@@ -424,27 +424,30 @@ class MysqlIndexStore {
       "CONCAT('episode ', COALESCE(e.episode, 0))"
     ], tokens);
     const metadataClause = idClause(metadataIds, "e.id");
-    const [showRows] = await this.pool.execute(
-      `SELECT s.id, s.name, s.path,
-              COUNT(DISTINCT e.season) AS season_count,
-              COUNT(e.id) AS episode_count,
-              MAX(COALESCE(e.added_at_ms, e.mtime_ms, 0)) AS added_at_ms,
-              MIN(e.id) AS metadata_id
-       FROM media_shows s
-       LEFT JOIN media_episodes e ON e.collection = s.collection AND e.show_id = s.id
-       WHERE s.collection = ? AND (${showWhere.sql})
-       GROUP BY s.id, s.name, s.path
-       ORDER BY s.name LIMIT ${limit}`,
-      [collection, ...showWhere.params]
-    );
-    const [episodeRows] = await this.pool.execute(
-      `SELECT e.id, e.show_id, e.show_name, e.season, e.episode, e.title, e.filename,
-              e.file_path, e.added_at_ms, e.mtime_ms
-       FROM media_episodes e
-       WHERE e.collection = ? AND ((${episodeWhere.sql})${metadataClause.sql})
-       ORDER BY e.show_name, e.season, e.episode LIMIT ${limit}`,
-      [collection, ...episodeWhere.params, ...metadataClause.params]
-    );
+    const [[showRows], [episodeRows], movies] = await Promise.all([
+      this.pool.execute(
+        `SELECT s.id, s.name, s.path,
+                COUNT(DISTINCT e.season) AS season_count,
+                COUNT(e.id) AS episode_count,
+                MAX(COALESCE(e.added_at_ms, e.mtime_ms, 0)) AS added_at_ms,
+                MIN(e.id) AS metadata_id
+         FROM media_shows s
+         LEFT JOIN media_episodes e ON e.collection = s.collection AND e.show_id = s.id
+         WHERE s.collection = ? AND (${showWhere.sql})
+         GROUP BY s.id, s.name, s.path
+         ORDER BY s.name LIMIT ${limit}`,
+        [collection, ...showWhere.params]
+      ),
+      this.pool.execute(
+        `SELECT e.id, e.show_id, e.show_name, e.season, e.episode, e.title, e.filename,
+                e.file_path, e.added_at_ms, e.mtime_ms
+         FROM media_episodes e
+         WHERE e.collection = ? AND ((${episodeWhere.sql})${metadataClause.sql})
+         ORDER BY e.show_name, e.season, e.episode LIMIT ${limit}`,
+        [collection, ...episodeWhere.params, ...metadataClause.params]
+      ),
+      this.searchMovieCollection(collection, tokens, metadataIds, limit)
+    ]);
     const matchedShowIds = [...new Set(episodeRows.map((row) => row.show_id))];
     const existingShowIds = new Set(showRows.map((row) => row.id));
     const missingShowIds = matchedShowIds.filter((id) => !existingShowIds.has(id));
@@ -464,7 +467,6 @@ class MysqlIndexStore {
       );
       showRows.push(...derivedShows);
     }
-    const movies = await this.searchMovieCollection(collection, tokens, metadataIds, limit);
     const shows = showRows.map(showSummaryFromRow);
     for (const show of shows) {
       const matchedEpisode = episodeRows.find((row) => row.show_id === show.id && metadataIds.includes(row.id));
@@ -484,52 +486,37 @@ class MysqlIndexStore {
     const albumWhere = tokenWhere(["a.name", "r.name"], tokens);
     const trackWhere = tokenWhere(["t.artist_name", "t.album_artist", "t.artists_json", "t.album_name", "t.title"], tokens);
     const metadataClause = idClause(metadataIds, "t.id");
-    const [artistRows] = await this.pool.execute(
-      `SELECT a.id, a.name, a.path, COUNT(DISTINCT r.id) AS album_count,
-              COUNT(DISTINCT t.id) AS track_count, MAX(COALESCE(t.added_at_ms, t.mtime_ms, 0)) AS added_at_ms,
-              MIN(t.id) AS metadata_id
-       FROM media_artists a
-       LEFT JOIN media_albums r ON r.collection = a.collection AND r.artist_id = a.id
-       LEFT JOIN media_tracks t ON t.collection = a.collection AND t.artist_id = a.id
-       WHERE a.collection = ? AND (${artistWhere.sql})
-       GROUP BY a.id, a.name, a.path ORDER BY a.name LIMIT ${limit}`,
-      [collection, ...artistWhere.params]
-    );
-    const [albumRows] = await this.pool.execute(
-      `SELECT r.id, r.artist_id, a.name AS artist_name, r.name, r.release_year, r.path,
-              COUNT(t.id) AS track_count, MAX(COALESCE(t.added_at_ms, t.mtime_ms, 0)) AS added_at_ms,
-              MIN(t.id) AS metadata_id
-       FROM media_albums r
-       JOIN media_artists a ON a.collection = r.collection AND a.id = r.artist_id
-       LEFT JOIN media_tracks t ON t.collection = r.collection AND t.album_id = r.id
-       WHERE r.collection = ? AND (${albumWhere.sql})
-       GROUP BY r.id, r.artist_id, a.name, r.name, r.release_year, r.path
-       ORDER BY a.name, r.release_year, r.name LIMIT ${limit}`,
-      [collection, ...albumWhere.params]
-    );
-    const [trackRows] = await this.pool.execute(
-      `SELECT t.id, t.artist_id, t.artist_name, t.album_id, t.album_name, t.release_year,
-              t.disc_number, t.track_number, t.title, t.filename, t.file_path, t.added_at_ms, t.mtime_ms
-       FROM media_tracks t
-       WHERE t.collection = ? AND ((${trackWhere.sql})${metadataClause.sql})
-       ORDER BY t.artist_name, t.album_name, t.disc_number, t.track_number LIMIT ${limit}`,
-      [collection, ...trackWhere.params, ...metadataClause.params]
-    );
+    const [artistRows, [albumRows], [trackRows]] = await Promise.all([
+      this.loadMusicArtistRows(collection, artistWhere, limit),
+      this.pool.execute(
+        `SELECT r.id, r.artist_id, a.name AS artist_name, r.name, r.release_year, r.path,
+                COUNT(t.id) AS track_count, MAX(COALESCE(t.added_at_ms, t.mtime_ms, 0)) AS added_at_ms,
+                MIN(t.id) AS metadata_id
+         FROM media_albums r
+         JOIN media_artists a ON a.collection = r.collection AND a.id = r.artist_id
+         LEFT JOIN media_tracks t ON t.collection = r.collection AND t.album_id = r.id
+         WHERE r.collection = ? AND (${albumWhere.sql})
+         GROUP BY r.id, r.artist_id, a.name, r.name, r.release_year, r.path
+         ORDER BY a.name, r.release_year, r.name LIMIT ${limit}`,
+        [collection, ...albumWhere.params]
+      ),
+      this.pool.execute(
+        `SELECT t.id, t.artist_id, t.artist_name, t.album_id, t.album_name, t.release_year,
+                t.disc_number, t.track_number, t.title, t.filename, t.file_path, t.added_at_ms, t.mtime_ms
+         FROM media_tracks t
+         WHERE t.collection = ? AND ((${trackWhere.sql})${metadataClause.sql})
+         ORDER BY t.artist_name, t.album_name, t.disc_number, t.track_number LIMIT ${limit}`,
+        [collection, ...trackWhere.params, ...metadataClause.params]
+      )
+    ]);
     const matchedArtistIds = [...new Set(trackRows.map((row) => row.artist_id))];
     const missingArtistIds = matchedArtistIds.filter((id) => !artistRows.some((row) => row.id === id));
     if (missingArtistIds.length > 0) {
       const placeholders = missingArtistIds.map(() => "?").join(", ");
-      const [derivedArtists] = await this.pool.execute(
-        `SELECT a.id, a.name, a.path, COUNT(DISTINCT r.id) AS album_count,
-                COUNT(DISTINCT t.id) AS track_count, MAX(COALESCE(t.added_at_ms, t.mtime_ms, 0)) AS added_at_ms,
-                MIN(t.id) AS metadata_id
-         FROM media_artists a
-         LEFT JOIN media_albums r ON r.collection = a.collection AND r.artist_id = a.id
-         LEFT JOIN media_tracks t ON t.collection = a.collection AND t.artist_id = a.id
-         WHERE a.collection = ? AND a.id IN (${placeholders})
-         GROUP BY a.id, a.name, a.path`,
-        [collection, ...missingArtistIds]
-      );
+      const derivedArtists = await this.loadMusicArtistRows(collection, {
+        sql: `a.id IN (${placeholders})`,
+        params: missingArtistIds
+      });
       artistRows.push(...derivedArtists);
     }
     const matchedAlbumIds = [...new Set(trackRows.map((row) => row.album_id))];
@@ -568,6 +555,25 @@ class MysqlIndexStore {
       albums,
       tracks: trackRows.map(trackFromRow)
     };
+  }
+
+  async loadMusicArtistRows(collection, where, limit = null) {
+    // Count albums separately so each track is joined only once per artist.
+    const [rows] = await this.pool.execute(
+      `SELECT a.id, a.name, a.path,
+              (SELECT COUNT(*) FROM media_albums r
+               WHERE r.collection = a.collection AND r.artist_id = a.id) AS album_count,
+              COUNT(t.id) AS track_count,
+              MAX(COALESCE(t.added_at_ms, t.mtime_ms, 0)) AS added_at_ms,
+              MIN(t.id) AS metadata_id
+       FROM media_artists a
+       LEFT JOIN media_tracks t ON t.collection = a.collection AND t.artist_id = a.id
+       WHERE a.collection = ? AND (${where.sql})
+       GROUP BY a.collection, a.id, a.name, a.path
+       ORDER BY a.name${limit === null ? "" : ` LIMIT ${limit}`}`,
+      [collection, ...where.params]
+    );
+    return rows;
   }
 
   async init() {
@@ -719,6 +725,7 @@ class MysqlIndexStore {
         local_artwork_path TEXT NULL,
         music_tags_read BOOLEAN NOT NULL DEFAULT FALSE,
         PRIMARY KEY (collection, id),
+        INDEX idx_media_tracks_artist (collection, artist_id),
         INDEX idx_media_tracks_album (collection, album_id),
         INDEX idx_media_tracks_title (title)
       )
@@ -750,6 +757,7 @@ class MysqlIndexStore {
     await ensureColumn(this.pool, "media_tracks", "has_embedded_artwork", "BOOLEAN NOT NULL DEFAULT FALSE");
     await ensureColumn(this.pool, "media_tracks", "local_artwork_path", "TEXT NULL");
     await ensureColumn(this.pool, "media_tracks", "music_tags_read", "BOOLEAN NOT NULL DEFAULT FALSE");
+    await ensureIndex(this.pool, "media_tracks", "idx_media_tracks_artist", "INDEX idx_media_tracks_artist (collection, artist_id)");
 
     this.initialized = true;
     logger.info(`[index] MySQL index store ready host=${this.config.host} database=${this.config.database}`);
@@ -1042,6 +1050,21 @@ async function ensureColumn(pool, table, column, definition) {
   }
 
   await pool.execute(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+}
+
+async function ensureIndex(pool, table, indexName, definition) {
+  const [rows] = await pool.execute(
+    `SELECT COUNT(*) AS count
+     FROM information_schema.STATISTICS
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND TABLE_NAME = ?
+       AND INDEX_NAME = ?`,
+    [table, indexName]
+  );
+  if (Number(rows[0].count) > 0) {
+    return;
+  }
+  await pool.execute(`ALTER TABLE ${table} ADD ${definition}`);
 }
 
 async function bulkInsert(connection, table, columns, rows) {

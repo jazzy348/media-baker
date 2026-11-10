@@ -86,22 +86,42 @@ module.exports = function createCatalogRoutes({ config, mediaIndex, ffmpeg, hls,
       const metadataRefs = mediaIndex.databaseBacked && metadata && metadata.searchCachedRefs
         ? await metadata.searchCachedRefs(query, categories.map((category) => category.mediaType), 1200)
         : [];
+      const metadataFinishedAt = Date.now();
       if (searchRequestClosed(req, res)) return;
       const metadataIdsByType = groupMetadataIds(metadataRefs);
-      const allItems = (await Promise.all(categories.map((category) => searchItemsForCategory(
-        mediaIndex,
-        category,
-        query,
-        metadataIdsByType.get(category.mediaType) || []
-      )))).flat();
+      const libraryDurations = new Map();
+      const allItems = (await Promise.all(categories.map(async (category) => {
+        const libraryStartedAt = Date.now();
+        const items = await searchItemsForCategory(
+          mediaIndex,
+          category,
+          query,
+          metadataIdsByType.get(category.mediaType) || []
+        );
+        libraryDurations.set(category.key, Date.now() - libraryStartedAt);
+        return items;
+      }))).flat();
+      const librariesFinishedAt = Date.now();
       if (searchRequestClosed(req, res)) return;
       const enrichedItems = (await withCachedMetadata(allItems, metadata, authContext(req))).filter(Boolean);
+      const enrichmentFinishedAt = Date.now();
       if (searchRequestClosed(req, res)) return;
       const rankedItems = fuzzySearch(enrichedItems, query).slice(0, 60);
+      const rankingFinishedAt = Date.now();
       const results = await withPlaybackProgress(rankedItems, progress, mediaIndex, req);
       if (searchRequestClosed(req, res)) return;
 
-      logger.full(`[search] query="${query}" libraries=${categories.length} metadataRefs=${metadataRefs.length} candidates=${allItems.length} results=${results.length} durationMs=${Date.now() - startedAt}`);
+      const finishedAt = Date.now();
+      logger.full([
+        `[search] query="${query}" libraries=${categories.length} metadataRefs=${metadataRefs.length} candidates=${allItems.length} results=${results.length}`,
+        `metadataMs=${metadataFinishedAt - startedAt}`,
+        `librariesMs=${librariesFinishedAt - metadataFinishedAt}`,
+        `enrichmentMs=${enrichmentFinishedAt - librariesFinishedAt}`,
+        `rankingMs=${rankingFinishedAt - enrichmentFinishedAt}`,
+        `progressMs=${finishedAt - rankingFinishedAt}`,
+        `libraryMs=${categories.map((category) => `${category.key}:${libraryDurations.get(category.key)}`).join(",")}`,
+        `durationMs=${finishedAt - startedAt}`
+      ].join(" "));
 
       res.json({
         query,

@@ -8,10 +8,12 @@ const logger = require("../utils/logger");
 const SEEK_AHEAD_THRESHOLD_SECONDS = 30;
 const SEEK_PRE_ROLL_SECONDS = 24;
 const SEEK_REASSERT_INTERVAL_MS = 1500;
-const HLS_CACHE_FORMAT_VERSION = "synthetic-vod-multitrack-v31";
+const HLS_CACHE_FORMAT_VERSION = "synthetic-vod-multitrack-v32";
 const HLS_CACHE_FORMAT_MARKER = ".hls-cache-format";
-const KEYFRAME_CACHE_FORMAT_VERSION = 2;
+const KEYFRAME_CACHE_FORMAT_VERSION = 3;
 const MAXIMUM_COPIED_SEGMENT_SECONDS = 60;
+const MAXIMUM_COPIED_SEGMENTS_PER_TARGET = 4;
+const AUDIO_TIMELINE_RESAMPLE_FILTER = "aresample=async=1000";
 const MEBIBYTE = 1024 * 1024;
 const STORAGE_MONITOR_INTERVAL_MS = 3000;
 
@@ -215,7 +217,7 @@ class HlsService {
         ? segmentStartSeconds(existingManifest, effectiveResumeState.resumeFromSegment)
         : 0,
       preserveCache: Boolean(existingManifest),
-      segmentTimeline: existingManifest && existingManifest.segments,
+      segmentTimeline: existingManifest ? existingManifest.segments || null : undefined,
       sourceSignature: existingManifest && existingManifest.sourceSignature
     });
   }
@@ -741,7 +743,7 @@ class HlsService {
         resumeFromSegment: effectiveResumeState.resumeFromSegment,
         resumeFromSeconds: segmentStartSeconds(currentManifest, effectiveResumeState.resumeFromSegment),
         preserveCache: true,
-        segmentTimeline: currentManifest.segments,
+        segmentTimeline: currentManifest.segments || null,
         sourceSignature: currentManifest.sourceSignature
       }
     ).finally(() => this.activeSetups.delete(cacheKey));
@@ -839,7 +841,7 @@ class HlsService {
           requestedSegment: targetSegment,
           supersededPrioritySegments,
           preserveCache: true,
-          segmentTimeline: manifest.segments,
+          segmentTimeline: manifest.segments || null,
           sourceSignature: manifest.sourceSignature
         }
       );
@@ -1081,7 +1083,7 @@ class HlsService {
       resumeFromSegment = 0;
       resumeFromSeconds = 0;
       preserveCache = false;
-      reusableSegmentTimeline = null;
+      reusableSegmentTimeline = undefined;
     }
     logger.info(`[hls] start input="${inputPath}" cacheDir="${cacheDir}" playlist="${playlistPath}" audio=${options.audio} audioChannels=${options.audioChannels} quality=${options.quality} resumeSegment=${resumeFromSegment}`);
     await this.cleanupExpired();
@@ -1100,7 +1102,7 @@ class HlsService {
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       const beforeSignature = await sourceFileSignature(inputPath);
       if (!sourceSignaturesMatch(resume.sourceSignature, beforeSignature)) {
-        reusableSegmentTimeline = null;
+        reusableSegmentTimeline = undefined;
       }
       try {
         probe = await this.ffmpeg.probe(inputPath, isAudioFile(inputPath)
@@ -1123,7 +1125,7 @@ class HlsService {
           resumeFromSegment = 0;
           resumeFromSeconds = 0;
         }
-        reusableSegmentTimeline = null;
+        reusableSegmentTimeline = undefined;
         await delay(250);
         continue;
       }
@@ -1143,7 +1145,7 @@ class HlsService {
         resumeFromSegment = 0;
         resumeFromSeconds = 0;
       }
-      reusableSegmentTimeline = null;
+      reusableSegmentTimeline = undefined;
       await delay(250);
     }
     const manifest = buildManifest(probe, hlsBuild.segmentSeconds || this.config.hls.segmentSeconds, {
@@ -1266,7 +1268,7 @@ class HlsService {
           resumeFromSegment,
           resumeFromSeconds,
           preserveCache: false,
-          segmentTimeline: reusableSegmentTimeline,
+          segmentTimeline: hlsBuild.segmentTimeline,
           sourceSignature: verifiedSourceSignature,
           disableHardwareDecode: true
         });
@@ -1382,8 +1384,9 @@ class HlsService {
     let videoCodec = needsTranscode.video || subtitle
       ? hardwareEncoder || "libx264"
       : "copy";
-    let segmentTimeline = Array.isArray(resume.segmentTimeline) ? resume.segmentTimeline : null;
-    if (videoCodec === "copy" && !segmentTimeline) {
+    let segmentTimeline = videoCodec === "copy" ? resume.segmentTimeline : null;
+    // A resumed cache keeps the segmentation mode selected at its first launch.
+    if (videoCodec === "copy" && segmentTimeline === undefined) {
       segmentTimeline = await this.cachedKeyframeTimelineFor(
         resume.mediaFile,
         videoStream,
@@ -1443,8 +1446,11 @@ class HlsService {
       args.push(...hardwareProfile.hwaccelArgs);
     }
 
-    if (resume.resumeFromSeconds > 0) {
-      args.push("-ss", formatFfmpegSeconds(resume.resumeFromSeconds));
+    const seekSeconds = resume.resumeFromSeconds > 0
+      ? formatFfmpegSeconds(resume.resumeFromSeconds, videoCodec === "copy" ? 6 : 3)
+      : null;
+    if (seekSeconds) {
+      args.push("-ss", seekSeconds);
     }
 
     args.push("-i", inputPath);
@@ -1504,7 +1510,7 @@ class HlsService {
     if (!videoOnly && audioCodec === "aac") {
       args.push("-af", composeFilters([
         audioMode.filter,
-        audioTimelineResampleFilter(audioStream, preserveSourceTimestamps)
+        AUDIO_TIMELINE_RESAMPLE_FILTER
       ]));
       if (audioMode.channels) {
         args.push("-ac", String(audioMode.channels));
@@ -1517,6 +1523,10 @@ class HlsService {
       // MPEG-TS requires Annex B start codes; relying on the muxer's implicit
       // conversion is inconsistent across FFmpeg builds.
       args.push("-bsf:v", "h264_mp4toannexb");
+      if (seekSeconds) {
+        // The demuxer can seek to an earlier keyframe than requested.
+        args.push("-copypriorss:v", "0");
+      }
     }
 
     if (videoCodec === "libx264") {
@@ -1551,8 +1561,8 @@ class HlsService {
 
     const hlsFlags = ["independent_segments", "temp_file"];
 
-    if (resume.resumeFromSeconds > 0) {
-      args.push("-output_ts_offset", formatFfmpegSeconds(resume.resumeFromSeconds));
+    if (seekSeconds) {
+      args.push("-output_ts_offset", seekSeconds);
     } else if (videoOnly) {
       args.push("-avoid_negative_ts", "disabled");
     } else {
@@ -1569,7 +1579,8 @@ class HlsService {
       "-f",
       "hls",
       "-hls_time",
-      String(this.config.hls.segmentSeconds),
+      // Copied video uses the same keyframe boundaries before and after a seek.
+      videoCodec === "copy" ? "0" : String(this.config.hls.segmentSeconds),
       "-hls_list_size",
       "0",
       "-hls_flags",
@@ -1621,7 +1632,7 @@ class HlsService {
     if (audioCodec === "aac") {
       args.push("-af", composeFilters([
         audioMode.filter,
-        audioTimelineResampleFilter(audioStream, preserveSourceTimestamps)
+        AUDIO_TIMELINE_RESAMPLE_FILTER
       ]));
       if (audioMode.channels) {
         args.push("-ac", String(audioMode.channels));
@@ -1978,18 +1989,6 @@ function selectAudioMode(audioStream, preference) {
 
 function audioBitrate(audioMode) {
   return audioMode.id === "stereo" ? "160k" : "384k";
-}
-
-function audioTimelineResampleFilter(audioStream, preserveSourceTimestamps) {
-  let firstPts = 0;
-  if (preserveSourceTimestamps) {
-    const startSeconds = Number(audioStream && audioStream.start_time);
-    const sampleRate = Number(audioStream && audioStream.sample_rate);
-    if (Number.isFinite(startSeconds) && Number.isFinite(sampleRate) && sampleRate > 0) {
-      firstPts = Math.round(startSeconds * sampleRate);
-    }
-  }
-  return `aresample=async=1000:first_pts=${firstPts}`;
 }
 
 function streamIndex(value) {
@@ -2363,7 +2362,7 @@ function buildVodPlaylist(manifest) {
   ];
 
   for (let index = 0; index < manifest.segmentCount; index += 1) {
-    lines.push(`#EXTINF:${segmentDuration(manifest, index).toFixed(3)},`);
+    lines.push(`#EXTINF:${segmentDuration(manifest, index).toFixed(6)},`);
     lines.push(`segment_${String(index).padStart(5, "0")}.ts`);
   }
 
@@ -2415,26 +2414,19 @@ function buildKeyframeSegmentTimeline(keyframes, probe, videoStream, targetSecon
   if (!duration || !Array.isArray(keyframes) || keyframes.length === 0) return [];
   const streamStart = Number.parseFloat(videoStream && videoStream.start_time);
   const formatStart = Number.parseFloat(probe && probe.format && probe.format.start_time);
-  const origin = Number.isFinite(streamStart)
-    ? streamStart
-    : Number.isFinite(formatStart) ? formatStart : keyframes[0];
-  const normalized = keyframes
-    .map((timestamp) => Number(timestamp) - origin)
-    .filter((timestamp) => Number.isFinite(timestamp) && timestamp >= -0.05 && timestamp < duration)
-    .map((timestamp) => Math.max(0, timestamp))
-    .sort((a, b) => a - b);
-  if (normalized.length === 0 || normalized[0] > 0.5) return [];
-
-  const starts = [0];
-  let nextBoundary = targetSeconds;
-  for (const timestamp of normalized) {
-    if (timestamp >= nextBoundary && duration - timestamp > 0.05) {
-      starts.push(timestamp);
-      while (nextBoundary <= timestamp) {
-        nextBoundary += targetSeconds;
-      }
-    }
+  const origin = Number.isFinite(formatStart)
+    ? formatStart
+    : Number.isFinite(streamStart) ? streamStart : keyframes[0];
+  const starts = keyframes.map((timestamp) => roundSeconds(timestamp - origin));
+  const targetCount = Math.ceil(duration / targetSeconds);
+  if (!Number.isFinite(starts[0]) || Math.abs(starts[0]) > 0.5
+    || starts.length > Math.min(100000, MAXIMUM_COPIED_SEGMENTS_PER_TARGET * targetCount)) {
+    return [];
   }
+  starts[0] = 0;
+  if (starts.some((timestamp, index) => !Number.isFinite(timestamp)
+    || timestamp >= duration
+    || (index > 0 && timestamp <= starts[index - 1]))) return [];
   return starts.map((startSeconds, index) => ({
     startSeconds: roundSeconds(startSeconds),
     durationSeconds: roundSeconds((starts[index + 1] || duration) - startSeconds)
@@ -2504,13 +2496,13 @@ function abortableDelay(ms, signal) {
   });
 }
 
-function formatFfmpegSeconds(seconds) {
+function formatFfmpegSeconds(seconds, precision = 3) {
   const value = Number(seconds);
   if (!Number.isFinite(value) || value <= 0) {
     return "0";
   }
 
-  return value.toFixed(3).replace(/\.?0+$/, "");
+  return value.toFixed(precision).replace(/\.?0+$/, "");
 }
 
 function shouldRepositionTranscode(active, bounds, targetSegment, manifest) {
