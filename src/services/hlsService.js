@@ -13,6 +13,7 @@ const HLS_CACHE_FORMAT_MARKER = ".hls-cache-format";
 const KEYFRAME_CACHE_FORMAT_VERSION = 3;
 const MAXIMUM_COPIED_SEGMENT_SECONDS = 60;
 const MAXIMUM_COPIED_SEGMENTS_PER_TARGET = 4;
+// Keep input timestamps when FFmpeg reinitializes the audio filter graph.
 const AUDIO_TIMELINE_RESAMPLE_FILTER = "aresample=async=1000";
 const MEBIBYTE = 1024 * 1024;
 const STORAGE_MONITOR_INTERVAL_MS = 3000;
