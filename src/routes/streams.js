@@ -4,11 +4,12 @@ const path = require("path");
 const { httpError, isClientAbort } = require("../utils/httpErrors");
 const { resolveMediaFile } = require("../services/mediaResolver");
 const { getMediaPlaybackOptions } = require("../services/mediaOptions");
+const { STREAM_PATH } = require("../services/librarySharingService");
 const logger = require("../utils/logger");
 
 module.exports = function createStreamRoutes({ mediaIndex, hls, images, ffmpeg, subtitles, playbackTokens, progress, skipDetection }, options = {}) {
   const router = express.Router();
-  const streamSurface = ["web", "watch"].includes(options.surface) ? options.surface : "copy";
+  const streamSurface = ["web", "watch", "share"].includes(options.surface) ? options.surface : "copy";
 
   router.get("/:mediaType/:id/image", async (req, res, next) => {
     try {
@@ -21,8 +22,8 @@ module.exports = function createStreamRoutes({ mediaIndex, hls, images, ffmpeg, 
         return next(httpError(404, "Image not found"));
       }
       const mediaFile = await resolveMediaFile(mediaIndex, req.params.mediaType, req.params.id);
-      const filePath = await images.fileFor(mediaFile, 1024);
-      res.set("Cache-Control", "private, max-age=86400");
+      const filePath = streamSurface === "share" ? await images.fileFor(mediaFile) : await images.fileFor(mediaFile, 1024);
+      res.set("Cache-Control", streamSurface === "share" ? "private, no-store" : "private, max-age=86400");
       res.type(path.extname(filePath));
       res.sendFile(filePath, (err) => {
         if (err && !isClientAbort(err)) {
@@ -74,15 +75,18 @@ module.exports = function createStreamRoutes({ mediaIndex, hls, images, ffmpeg, 
       if (segmentWait.signal.aborted || segment && segment.status === "aborted") {
         return;
       }
+      if (segment && segment.status === "failed") {
+        return next(httpError(502, "FFmpeg could not finish generating this stream"));
+      }
       if (segment && segment.status === "pending") {
-        logger.full(`[hls] segment pending cacheKey=${req.params.cacheKey} filename=${req.params.filename} reason=${segment.reason}`);
+        logger.info(`[hls] segment pending cacheKey=${req.params.cacheKey} filename=${req.params.filename} reason=${segment.reason}`);
         res.set("Retry-After", "2");
         res.status(503).json({ error: "HLS segment is still being generated" });
         return;
       }
 
       if (!segment || segment.status !== "ready") {
-        logger.full(`[hls] segment missing cacheKey=${req.params.cacheKey} filename=${req.params.filename} reason=${segment && segment.reason || "unknown"}`);
+        logger.info(`[hls] segment missing cacheKey=${req.params.cacheKey} filename=${req.params.filename} reason=${segment && segment.reason || "unknown"}`);
         return next(httpError(404, "HLS file not found"));
       }
 
@@ -345,6 +349,7 @@ function canUseWebStream(req, mediaType, surface) {
 function streamBasePath(surface) {
   if (surface === "web") return "/api/web-streams";
   if (surface === "watch") return "/api/watch-streams";
+  if (surface === "share") return STREAM_PATH;
   return "/api/streams";
 }
 
@@ -369,6 +374,9 @@ function contentTypeFor(filename) {
 }
 
 function createHlsToken(playbackTokens, surface, cacheKey, payload, mediaType, mediaId, completionStartSeconds = null) {
+  if (surface === "share") {
+    return playbackTokens.createShareHlsToken(payload.shareId, cacheKey, mediaType, mediaId);
+  }
   if (surface === "web") {
     return playbackTokens.createWebHlsToken(cacheKey, mediaType, mediaId, payload.userId || "global");
   }

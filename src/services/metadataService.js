@@ -80,6 +80,29 @@ class MetadataService {
     return toPublicRecord(record, false);
   }
 
+  async getDetailsForMedia(mediaType, mediaFile) {
+    return this.withEpisodeOverview(await this.getForMedia(mediaType, mediaFile), mediaFile);
+  }
+
+  async withEpisodeOverview(record, mediaFile) {
+    if (!record.available || !isEpisodeFile(mediaFile)) {
+      return record;
+    }
+
+    let overview = record.episodeOverview;
+    if (overview === undefined && record.episodeMatched !== false && record.providerId
+      && metadataUnavailableReason(this.config) === null) {
+      try {
+        const episode = await this.fetchTmdbEpisode(record.providerId, mediaFile.season, mediaFile.episode);
+        overview = episode?.overview;
+      } catch (err) {
+        logger.full(`[metadata] episode overview lookup failed id=${mediaFile.id} providerId=${record.providerId} message="${err.message}"`);
+      }
+    }
+
+    return { ...record, overview: overview || null };
+  }
+
   async getCachedForMedia(mediaType, mediaId) {
     const cached = await this.store.get(mediaType, mediaId);
     return cached ? toPublicRecord(cached, true) : null;
@@ -102,11 +125,6 @@ class MetadataService {
       let response;
       if (kind === "music") {
         response = await this.customMetadata.media("music", cached.providerId, {
-          language: this.config.language,
-          artworkLanguages: this.config.posterLanguages
-        });
-      } else if (kind === "tv" && isEpisodeFile(mediaFile)) {
-        response = await this.customMetadata.episode(cached.providerId, mediaFile.season, mediaFile.episode, {
           language: this.config.language,
           artworkLanguages: this.config.posterLanguages
         });
@@ -292,7 +310,7 @@ class MetadataService {
       : createMissingRecord(mediaType, mediaFile.id, "tmdb");
 
     await this.store.save(record);
-    return toPublicRecord(record, false);
+    return this.withEpisodeOverview(toPublicRecord(record, false), mediaFile);
   }
 
   async searchCandidatesForMedia(mediaType, mediaFile, input = {}) {
@@ -358,7 +376,7 @@ class MetadataService {
     const result = await this.fetchTmdbDetails(query.kind, providerId);
     const record = await this.createFoundRecord(mediaType, mediaFile.id, query.kind, result);
     await this.store.save(record);
-    return toPublicRecord(record, false);
+    return this.withEpisodeOverview(toPublicRecord(record, false), mediaFile);
   }
 
   async matchProviderForShow(mediaType, showId, episodes, input = {}) {
@@ -390,8 +408,9 @@ class MetadataService {
       this.thumbnailInFlight.delete(recordKey(mediaType, record.mediaId));
     }
 
-    const matchedEpisodes = records.slice(1).filter((record) => episodeMatchStatus(record) === true).length;
-    const unmatchedEpisodes = records.slice(1).filter((record) => episodeMatchStatus(record) === false).length;
+    const matchStatuses = records.slice(1).map((record) => episodeMatchStatus(parseSourceJson(record.sourceJson)));
+    const matchedEpisodes = matchStatuses.filter((matched) => matched === true).length;
+    const unmatchedEpisodes = matchStatuses.filter((matched) => matched === false).length;
     const uncheckedEpisodes = mediaFiles.length - matchedEpisodes - unmatchedEpisodes;
     logger.info(`[metadata] matched TV show mediaType=${mediaType} showId=${showId} providerId=${providerId} matchedEpisodes=${matchedEpisodes} unmatchedEpisodes=${unmatchedEpisodes} uncheckedEpisodes=${uncheckedEpisodes}`);
     return {
@@ -1058,7 +1077,8 @@ class MetadataService {
     }
 
     try {
-      const stillPath = await this.findEpisodeStillPath(record.providerId, mediaFile.season, mediaFile.episode);
+      const episode = await this.fetchTmdbEpisode(record.providerId, mediaFile.season, mediaFile.episode);
+      const stillPath = episode?.still_path;
       if (!stillPath) {
         await this.saveThumbnailState(record, {
           thumbnailUnavailable: true,
@@ -1082,7 +1102,7 @@ class MetadataService {
     }
   }
 
-  async findEpisodeStillPath(providerId, season, episode) {
+  async fetchTmdbEpisode(providerId, season, episode) {
     const seasonNumber = Number.parseInt(season, 10);
     const episodeNumber = Number.parseInt(episode, 10);
     if (!Number.isFinite(seasonNumber) || !Number.isFinite(episodeNumber)) {
@@ -1092,8 +1112,7 @@ class MetadataService {
     const params = new URLSearchParams({
       language: this.config.language
     });
-    const data = await this.fetchJson(`${TMDB_API_BASE}/tv/${providerId}/season/${seasonNumber}/episode/${episodeNumber}?${params.toString()}`);
-    return data && data.still_path || null;
+    return this.fetchJson(`${TMDB_API_BASE}/tv/${encodeURIComponent(providerId)}/season/${seasonNumber}/episode/${episodeNumber}?${params.toString()}`);
   }
 
   async generateLocalThumbnail(mediaType, mediaFile, record) {
@@ -1727,15 +1746,15 @@ function episodeRecordForShow(showRecord, episode, episodeMatches) {
         season,
         episode: episodeNumber,
         name: matchedEpisode && matchedEpisode.name || null,
-        providerId: matchedEpisode && matchedEpisode.id ? String(matchedEpisode.id) : null
+        providerId: matchedEpisode && matchedEpisode.id ? String(matchedEpisode.id) : null,
+        overview: seasonChecked ? matchedEpisode?.overview || null : undefined
       }
     })
   };
 }
 
-function episodeMatchStatus(record) {
-  const source = parseSourceJson(record && record.sourceJson);
-  const matched = source && source.mediaBakerEpisode && source.mediaBakerEpisode.matched;
+function episodeMatchStatus(source) {
+  const matched = source?.mediaBakerEpisode?.matched;
   return typeof matched === "boolean" ? matched : null;
 }
 
@@ -2127,19 +2146,21 @@ function toPublicRecord(record, cached) {
     };
   }
 
+  const source = parseSourceJson(record.sourceJson);
   return {
     available: true,
     cached,
     provider: record.provider,
     providerId: record.providerId,
     title: record.title,
-    aliases: metadataAliases(record),
+    aliases: metadataAliases(record, source),
     releaseYear: record.releaseYear,
     overview: record.overview,
     posterFilename: record.posterFilename,
     posterUnavailable: Boolean(record.posterUnavailable),
     posterUnavailableReason: record.posterUnavailableReason || null,
-    episodeMatched: episodeMatchStatus(record)
+    episodeMatched: episodeMatchStatus(source),
+    episodeOverview: source?.mediaBakerEpisode?.overview
   };
 }
 
@@ -2171,8 +2192,7 @@ function isEpisodeFile(mediaFile) {
     && mediaFile.episode !== undefined;
 }
 
-function metadataAliases(record) {
-  const source = parseSourceJson(record.sourceJson);
+function metadataAliases(record, source) {
   return uniqueText([
     source && source.title,
     source && source.name,

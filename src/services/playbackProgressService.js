@@ -458,24 +458,10 @@ class PlaybackProgressService {
 
   async history(mediaIndex, metadata, authToken, authParamName = "authToken", allowedLibraryKey = null, userId = "global") {
     const records = await this.store.list(userId);
-    const items = [];
-    for (const record of records) {
-      if (!recordAllowed(record, allowedLibraryKey)) {
-        continue;
-      }
-
-      if (record.status !== STATUS_WATCHED && record.status !== STATUS_IN_PROGRESS) {
-        continue;
-      }
-
-      const mediaFile = await mediaFileForRecord(mediaIndex, record);
-      if (!mediaFile) {
-        continue;
-      }
-
-      items.push(await this.cardForRecord(mediaIndex, metadata, authToken, authParamName, record, mediaFile, "history"));
-    }
-
+    const candidates = records.filter((record) => recordAllowed(record, allowedLibraryKey)
+      && [STATUS_WATCHED, STATUS_IN_PROGRESS].includes(record.status));
+    const entries = await historyEntries(mediaIndex, candidates);
+    const items = await this.cardsForRecords(mediaIndex, metadata, authToken, authParamName, entries);
     return items.sort((a, b) => timeMs(b.updatedAt) - timeMs(a.updatedAt));
   }
 
@@ -489,26 +475,9 @@ class PlaybackProgressService {
       offset: options.offset,
       limit: limit + 1
     });
-    const pageRecords = records.slice(0, limit);
-    const items = [];
-    for (const record of pageRecords) {
-      const mediaFile = await mediaFileForRecord(mediaIndex, record);
-      if (!mediaFile) {
-        continue;
-      }
-      items.push({
-        ...await this.cardForRecord(
-          mediaIndex,
-          metadata,
-          authToken,
-          authParamName,
-          record,
-          mediaFile,
-          "history"
-        ),
-        userId: record.userId || "global"
-      });
-    }
+    const entries = await historyEntries(mediaIndex, records.slice(0, limit));
+    const cards = await this.cardsForRecords(mediaIndex, metadata, authToken, authParamName, entries);
+    const items = cards.map((card, index) => ({ ...card, userId: entries[index].record.userId || "global" }));
 
     return {
       items,
@@ -645,9 +614,9 @@ function progressCard(mediaIndex, metadata, authToken, authParamName, record, me
     metadataTitle: cached && cached.available ? cached.title : null,
     metadataAliases: cached && cached.available ? cached.aliases || [] : [],
     posterUrl: seriesPosterUrl || (cached && cached.posterFilename ? metadata.posterUrl(cached.posterFilename, authToken, authParamName) : item.posterUrl),
-    thumbnailUrl: (item.showId || item.localThumbnail) && metadata
+    thumbnailUrl: mediaFile.thumbnailUrl || ((item.showId || item.localThumbnail) && metadata
       ? metadata.thumbnailUrl(record.mediaType, item.id, authToken, authParamName)
-      : item.thumbnailUrl,
+      : item.thumbnailUrl),
     seasonPosterUrl: item.showId && Number(item.season) !== 0 && metadata
       ? metadata.seasonPosterUrl(record.mediaType, item.id, authToken, authParamName)
       : seriesPosterUrl,
@@ -655,6 +624,18 @@ function progressCard(mediaIndex, metadata, authToken, authParamName, record, me
     onDeckReason: reason,
     updatedAt: record.updatedAt || null
   };
+}
+
+async function historyEntries(mediaIndex, records) {
+  const candidates = records.filter((record) => {
+    const library = mediaIndex.libraryForKey(record.mediaType);
+    return library && library.trackProgress !== false && library.type !== "images";
+  });
+  const files = await mediaIndex.getMediaFiles(candidates);
+  return candidates.flatMap((record) => {
+    const mediaFile = files.get(recordKey(record.mediaType, record.mediaId));
+    return mediaFile ? [{ record, mediaFile, reason: "history" }] : [];
+  });
 }
 
 function itemFromMediaFile(mediaIndex, mediaType, mediaFile) {
@@ -707,19 +688,11 @@ function itemFromMediaFile(mediaIndex, mediaType, mediaFile) {
 
 async function mediaFileForRecord(mediaIndex, record, requireProgressTracking = true) {
   const library = mediaIndex.libraryForKey(record.mediaType);
-  if (!library || requireProgressTracking && library.trackProgress === false) {
+  if (!library || library.type === "images" || requireProgressTracking && library.trackProgress === false) {
     return null;
   }
-
-  if (library.type === "tv") {
-    return await mediaIndex.getEpisode(record.mediaId, library.key) || await mediaIndex.getMovie(record.mediaId, library.key);
-  }
-
-  if (library.type === "music") {
-    return await mediaIndex.getTrack(record.mediaId, library.key);
-  }
-
-  return await mediaIndex.getMovie(record.mediaId, library.key);
+  const files = await mediaIndex.getMediaFiles([record]);
+  return files.get(recordKey(record.mediaType, record.mediaId)) || null;
 }
 
 function compareEpisodes(a, b) {

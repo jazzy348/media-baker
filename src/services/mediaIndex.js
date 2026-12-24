@@ -620,7 +620,7 @@ class MediaIndex {
     } else if (library.type === "images") {
       collection = await this.scanImageLibrary(library.path);
     } else {
-      collection = await this.scanMovieLibrary(library.path);
+      collection = await this.scanMovieLibrary(library.path, library.ignoredRootDirectory);
     }
     return reconcileMediaIdentity(collection, previousCollection, library.type);
   }
@@ -698,10 +698,10 @@ class MediaIndex {
     };
   }
 
-  async scanMovieLibrary(libraryPath) {
+  async scanMovieLibrary(libraryPath, ignoredRootDirectory) {
     const items = [];
     const byId = {};
-    const videoFiles = await this.findVideoFiles(libraryPath);
+    const videoFiles = await this.findVideoFiles(libraryPath, ignoredRootDirectory);
     const filesPerDir = countFilesPerDirectory(videoFiles);
 
     for (const filePath of videoFiles) {
@@ -918,11 +918,11 @@ class MediaIndex {
     };
   }
 
-  async findVideoFiles(dirPath) {
-    return this.findMediaFiles(dirPath, isVideoFile);
+  async findVideoFiles(dirPath, ignoredRootDirectory) {
+    return this.findMediaFiles(dirPath, isVideoFile, null, ignoredRootDirectory);
   }
 
-  async findMediaFiles(dirPath, predicate, reportProgress = null) {
+  async findMediaFiles(dirPath, predicate, reportProgress = null, ignoredRootDirectory = null) {
     const result = [];
     const readFailures = [];
     if (!this.scanReadFailures) this.scanReadFailures = new Map();
@@ -933,6 +933,7 @@ class MediaIndex {
       for (const entry of await this.safeReadDir(currentPath, currentPath === dirPath, readFailures)) {
         const entryPath = path.join(currentPath, entry.name);
         if (entry.isDirectory()) {
+          if (currentPath === dirPath && entry.name === ignoredRootDirectory) continue;
           await visit(entryPath);
           continue;
         }

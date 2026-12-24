@@ -2,8 +2,9 @@ const express = require("express");
 const logger = require("../utils/logger");
 const { httpError } = require("../utils/httpErrors");
 const { syncYtDlpLibrary } = require("../services/ytdlpService");
+const { sharingMiddleware } = require("../services/sharedLibraryReader");
 
-module.exports = function createLibraryRoutes({ config, mediaIndex, metadata, progress, libraryService, appSettings, indexScanScheduler }) {
+module.exports = function createLibraryRoutes({ config, mediaIndex, metadata, progress, libraryService, appSettings, indexScanScheduler, librarySharing }) {
   const router = express.Router();
 
   router.use((req, res, next) => {
@@ -13,6 +14,8 @@ module.exports = function createLibraryRoutes({ config, mediaIndex, metadata, pr
     }
     next();
   });
+
+  if (librarySharing) router.use(sharingMiddleware(librarySharing, progress, "libraries"));
 
   router.get("/", requireAnyPermission(["canManageLibraries", "canReindex"]), async (req, res, next) => {
     try {

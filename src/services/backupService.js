@@ -562,6 +562,7 @@ function jsonDataFiles(config) {
   return [
     { name: "accounts", path: config.accountStorePath },
     { name: "libraries", path: config.libraryStorePath },
+    { name: "library-sharing", path: config.librarySharingStorePath, optionalOnRestore: true },
     { name: "settings", path: config.settingsStorePath },
     { name: "media-index", path: config.indexPath },
     { name: "media-keyframes", path: config.keyframeStorePath },

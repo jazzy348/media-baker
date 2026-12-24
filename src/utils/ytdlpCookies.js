@@ -1,6 +1,7 @@
 const fs = require("fs/promises");
 const os = require("os");
 const path = require("path");
+const { isYoutubeUrl } = require("./ytdlpUrls");
 
 const COOKIE_HEADER = "# Netscape HTTP Cookie File";
 const HTTP_ONLY_PREFIX = "#HttpOnly_";
@@ -19,18 +20,6 @@ async function cookieArgsForUrl(config, url) {
   } catch (err) {
     if (err.code === "ENOENT") return [];
     throw err;
-  }
-}
-
-function isYoutubeUrl(value) {
-  try {
-    const hostname = new URL(String(value || "")).hostname.toLowerCase().replace(/^www\./, "");
-    return hostname === "youtube.com"
-      || hostname === "music.youtube.com"
-      || hostname === "youtu.be"
-      || hostname.endsWith(".youtube.com");
-  } catch (err) {
-    return false;
   }
 }
 
@@ -79,6 +68,5 @@ module.exports = {
   cookieArgsForUrl,
   cookieCount,
   cookieFilePath,
-  isYoutubeUrl,
   sanitiseYoutubeCookies
 };

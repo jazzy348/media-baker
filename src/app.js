@@ -16,6 +16,7 @@ const { StaticImageService } = require("./services/staticImageService");
 const { BrandingService } = require("./services/brandingService");
 const { FallbackStreamService } = require("./services/fallbackStreamService");
 const { safeRequestUrl } = require("./utils/safeRequestUrl");
+const { httpError } = require("./utils/httpErrors");
 const { MetadataStore } = require("./services/metadataStore");
 const { MetadataService } = require("./services/metadataService");
 const { PlaybackProgressStore } = require("./services/playbackProgressStore");
@@ -23,6 +24,7 @@ const { PlaybackProgressService } = require("./services/playbackProgressService"
 const { SubtitleService } = require("./services/subtitleService");
 const { IndexScanScheduler } = require("./services/indexScanScheduler");
 const { LibraryService } = require("./services/libraryService");
+const { LibrarySharingService, PEER_PATH, STREAM_PATH } = require("./services/librarySharingService");
 const { AccountService } = require("./services/accountService");
 const { AppSettingsService } = require("./services/appSettingsService");
 const { HardwareService } = require("./services/hardwareService");
@@ -55,6 +57,7 @@ const createHealthRoutes = require("./routes/health");
 const createCatalogRoutes = require("./routes/catalog");
 const createProgressRoutes = require("./routes/progress");
 const createLibraryRoutes = require("./routes/libraries");
+const { createShareAdminRoutes, createSharePeerRoutes } = require("./routes/librarySharing");
 const createStreamRoutes = require("./routes/streams");
 const createYtDlpRoutes = require("./routes/ytdlp");
 const createYtDlpRelayPlaybackRoutes = require("./routes/ytdlpRelayPlayback");
@@ -64,6 +67,7 @@ const { createFallbackSegmentRoutes } = createFallbackRoutes;
 const createDocsRoutes = require("./routes/docs");
 const createAppInfoRoutes = require("./routes/appInfo");
 const createBrandingRoutes = require("./routes/branding");
+const createPlezyRoutes = require("./routes/plezy");
 const createOpenMovieRoutes = require("./routes/openMovie");
 const createWatchTogetherRoutes = require("./routes/watchTogether");
 const createCopyQueueRoutes = require("./routes/copyQueues");
@@ -91,6 +95,8 @@ async function createApp() {
 
   const libraryService = new LibraryService(config);
   config.libraries = await libraryService.list();
+  const librarySharing = new LibrarySharingService(config);
+  await librarySharing.init();
   logger.info(`[config] libraries=${config.libraries.map((library) => `${library.key}:${library.type}:${library.path}`).join("; ")}`);
   const accountService = new AccountService(config);
   await accountService.init();
@@ -260,6 +266,7 @@ async function createApp() {
     skipDetection,
     indexScanScheduler,
     libraryService,
+    librarySharing,
     accountService,
     appSettings,
     hardware,
@@ -300,6 +307,26 @@ async function createApp() {
   skipDetection.start();
 
   app.use("/api/streams", createStreamAuthMiddleware(playbackTokens), createStreamRoutes(app.locals.services));
+  app.use(PEER_PATH, createSharePeerRoutes(app.locals.services));
+  app.use(STREAM_PATH, (req, res, next) => {
+    res.set({
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Retry-After",
+      "Cache-Control": "private, no-store",
+      "Referrer-Policy": "no-referrer"
+    });
+    if (req.method === "OPTIONS") {
+      res.set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+      res.set("Access-Control-Allow-Headers", "Range");
+      return res.sendStatus(204);
+    }
+    next();
+  }, createStreamAuthMiddleware(playbackTokens), (req, res, next) => {
+    if (!librarySharing.allowsPlayback(req.playbackTokenPayload)) {
+      return next(httpError(401, "Share access revoked or invalid"));
+    }
+    next();
+  }, createStreamRoutes(app.locals.services, { surface: "share" }));
   app.use("/api/relay-streams", createStreamAuthMiddleware(playbackTokens), createYtDlpRelayPlaybackRoutes(app.locals.services));
   app.use("/api/auth", createAuthRoutes(app.locals.services));
   app.use("/api/copy-queues", createCopyQueueRoutes(app.locals.services));
@@ -321,9 +348,11 @@ async function createApp() {
     createWatchTogetherStreamMiddleware(watchTogether),
     createStreamRoutes(app.locals.services, { surface: "watch" })
   );
+  app.use("/api/plezy", createPlezyRoutes(app.locals.services));
   app.use("/api/openmovie", createOpenMovieRoutes(app.locals.services));
   app.use(createAuthMiddleware(accountService));
 
+  app.use("/api/admin/library-sharing", createShareAdminRoutes(app.locals.services));
   app.use("/api/admin", createAdminRoutes(app.locals.services));
   app.use("/api/health", createHealthRoutes(app.locals.services));
   app.use("/api/catalog", createCatalogRoutes(app.locals.services));
@@ -413,9 +442,16 @@ async function createWebAppRevision(publicPath, version) {
 function shouldServeFallbackStream(req, fallbackStream) {
   return (req.method === "GET" || req.method === "HEAD")
     && req.authMode !== "library-view"
+    && ![PEER_PATH, STREAM_PATH, "/api/admin/library-sharing"].some((prefix) => req.path === prefix || req.path.startsWith(`${prefix}/`))
+    && !req.sharedLibraryRequest
     && fallbackStream
     && fallbackStream.ready
+    && !isCachedHlsSegmentRequest(req)
     && (isWebStreamRequest(req) || !isBrowserRequest(req));
+}
+
+function isCachedHlsSegmentRequest(req) {
+  return /^\/api\/(?:web-streams|watch-streams|streams)\/hls\/[^/]+\/segment_\d{5}\.ts\/?$/i.test(req.path);
 }
 
 function isWebStreamRequest(req) {

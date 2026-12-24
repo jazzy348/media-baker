@@ -333,14 +333,14 @@ class AccountService {
     return (data.accounts || []).map(publicAccount).sort((a, b) => a.username.localeCompare(b.username));
   }
 
-  async authenticate(username, password) {
+  async authenticate(username, password, scope) {
     const account = await this.findByUsername(username);
     if (!account || !await verifyPassword(password, account.passwordSalt, account.passwordHash)) {
       throw httpError(401, "Invalid username or password");
     }
 
     const token = crypto.randomBytes(TOKEN_BYTES).toString("base64url");
-    await this.saveSession(hashToken(token), account.id, Date.now() + SESSION_TTL_MS);
+    await this.saveSession(sessionHash(token, scope), account.id, Date.now() + SESSION_TTL_MS);
 
     return {
       token,
@@ -585,9 +585,9 @@ class AccountService {
     } : null;
   }
 
-  async verifySession(token) {
+  async verifySession(token, scope) {
     await this.init();
-    const sessionKey = hashToken(token);
+    const sessionKey = sessionHash(token, scope);
     const session = await this.findSession(sessionKey);
     if (!session) {
       return null;
@@ -777,9 +777,9 @@ class AccountService {
     return token;
   }
 
-  async logout(token) {
+  async logout(token, scope) {
     if (!token) return;
-    await this.removeSession(hashToken(token));
+    await this.removeSession(sessionHash(token, scope));
   }
 }
 
@@ -931,6 +931,12 @@ async function verifyPassword(password, salt, expectedHash) {
   const derived = await scryptAsync(String(password || ""), salt, 64);
   const expected = Buffer.from(expectedHash, "hex");
   return expected.length === derived.length && crypto.timingSafeEqual(expected, derived);
+}
+
+// Keep client-specific tokens out of the general web session namespace.
+function sessionHash(token, scope) {
+  if (!scope) return hashToken(token);
+  return crypto.createHmac("sha256", scope).update(token).digest("hex");
 }
 
 function hashToken(token) {

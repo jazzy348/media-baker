@@ -5,8 +5,9 @@ const logger = require("../utils/logger");
 const { httpError } = require("../utils/httpErrors");
 const { DEINTERLACE_MODES } = require("../utils/deinterlace");
 const { syncYtDlpLibrary } = require("../services/ytdlpService");
+const { createProgressLibraryIndex } = require("../services/sharedLibraryReader");
 
-module.exports = function createAdminRoutes({ accountService, appSettings, backups, branding, config, copyQueues, ffmpeg, fallbackStream, hardware, progress, playbackSync, mediaIndex, metadata, indexScanScheduler, playbackTokens, ytdlp, ytdlpRelay, iptv, updates, optimizer, skipDetection, tasks, watchTogether }) {
+module.exports = function createAdminRoutes({ accountService, appSettings, backups, branding, config, copyQueues, ffmpeg, fallbackStream, hardware, progress, playbackSync, mediaIndex, metadata, indexScanScheduler, playbackTokens, ytdlp, ytdlpRelay, iptv, updates, optimizer, skipDetection, tasks, watchTogether, librarySharing }) {
   const router = express.Router();
 
   router.use((req, res, next) => {
@@ -23,7 +24,7 @@ module.exports = function createAdminRoutes({ accountService, appSettings, backu
       const accounts = await accountService.list();
       res.json({
         accounts: req.user.permissions.isAdmin ? accounts : accounts.filter((account) => account.id === req.user.id),
-        libraries: config.libraries
+        libraries: [...config.libraries, ...(librarySharing?.assignedLibraries(req) || []).map(({ library }) => library)]
           .filter((library) => !allowedLibraryKeys || allowedLibraryKeys.has(library.key))
           .map((library) => ({ key: library.key, title: library.title })),
         features: {
@@ -545,8 +546,9 @@ module.exports = function createAdminRoutes({ accountService, appSettings, backu
       }
       const limit = Math.max(1, Math.min(Number.parseInt(req.query.limit, 10) || 100, 250));
       const offset = Math.max(0, Number.parseInt(req.query.offset, 10) || 0);
+      const shared = librarySharing ? await librarySharing.availableLibraries(req) : [];
       const page = await progress.adminHistory(
-        mediaIndex,
+        createProgressLibraryIndex(mediaIndex, librarySharing, req, shared),
         metadata,
         req.authToken,
         req.authParamName,
@@ -582,7 +584,9 @@ module.exports = function createAdminRoutes({ accountService, appSettings, backu
   router.get("/currently-playing", requirePermission("canViewUserHistory"), async (req, res, next) => {
     try {
       const { accountsById } = await loadHistorySubjects(accountService);
-      const items = await progress.currentlyPlaying(mediaIndex, metadata, req.authToken, req.authParamName);
+      const shared = librarySharing ? await librarySharing.availableLibraries(req) : [];
+      const libraryIndex = createProgressLibraryIndex(mediaIndex, librarySharing, req, shared);
+      const items = await progress.currentlyPlaying(libraryIndex, metadata, req.authToken, req.authParamName);
       res.json({
         items: items.map((item) => {
           const account = accountsById.get(item.userId);

@@ -3623,6 +3623,7 @@ textarea {
 }
 
 .api-key-form input,
+.library-sharing-form input:not([type="checkbox"]),
 .library-view-details input {
   width: 100%;
   min-height: 44px;
@@ -3633,6 +3634,10 @@ textarea {
   padding: 10px 12px;
   outline: 0;
   font: inherit;
+}
+
+.library-sharing-form button {
+  justify-self: start;
 }
 
 .api-key-form input:focus,

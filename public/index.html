@@ -719,6 +719,7 @@
             <button id="adminAccountsTab" class="admin-nav-button" type="button">Accounts</button>
             <button id="adminApiKeysTab" class="admin-nav-button" type="button">Keys</button>
             <button id="adminLibrariesTab" class="admin-nav-button" type="button">Libraries</button>
+            <button id="adminLibrarySharingTab" class="admin-nav-button hidden" type="button">Library Sharing</button>
             <button id="adminDuplicatesTab" class="admin-nav-button" type="button">Duplicates</button>
             <button id="adminBackupsTab" class="admin-nav-button" type="button">Backup &amp; Restore</button>
             <button id="adminOptimizerTab" class="admin-nav-button" type="button">Optimise</button>
@@ -910,6 +911,36 @@
             </section>
             <p id="libraryManagerStatus" class="status"></p>
             <div id="libraryManagerList" class="library-manager-list"></div>
+          </section>
+          <section id="adminLibrarySharingPage" class="admin-page hidden">
+            <div class="admin-page-heading">
+              <h2>Library Sharing</h2>
+              <button id="refreshLibrarySharing" class="secondary-button compact-button" type="button">Refresh</button>
+            </div>
+            <p id="librarySharingStatus" class="status" role="status"></p>
+            <section class="keys-section">
+              <h3 class="keys-list-heading">Sending</h3>
+              <form id="createLibraryShare" class="library-view-form library-sharing-form">
+                <label>Share name<input name="name" type="text" maxlength="100" required autocomplete="off"></label>
+                <label>Server address<input name="origin" type="url" required></label>
+                <fieldset class="library-view-libraries-field">
+                  <legend>Libraries to share</legend>
+                  <div id="shareLibraryChoices" class="library-view-library-options"></div>
+                </fieldset>
+                <button class="primary-button" type="submit">Create share URL</button>
+              </form>
+              <div id="outgoingLibraryShares" class="library-manager-list"></div>
+            </section>
+            <section class="keys-section">
+              <h3 class="keys-list-heading">Receiving</h3>
+              <form id="importLibraryShare" class="library-view-form library-sharing-form">
+                <label>Share URL<input name="url" type="url" autocomplete="off" required></label>
+                <label>Share name <input name="name" type="text" maxlength="100" placeholder="Use sender’s name" autocomplete="off"></label>
+                <button class="primary-button" type="submit">Add shared libraries</button>
+              </form>
+              <p class="status">Grant users access to received libraries under Accounts.</p>
+              <div id="incomingLibraryShares" class="library-manager-list"></div>
+            </section>
           </section>
           <section id="adminDuplicatesPage" class="admin-page hidden">
             <div class="admin-page-heading">

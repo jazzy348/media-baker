@@ -66,7 +66,7 @@ const state = {
   ytdlpAdminStatus: null,
   branding: null,
   dismissedUpdateVersion: null,
-  selectedPlaybackShuffle: null
+  selectedPlaybackSequence: null
 };
 
 const LIBRARY_PAGE_SIZE = 72;
@@ -439,6 +439,7 @@ const els = {
   adminAccountsTab: document.getElementById("adminAccountsTab"),
   adminApiKeysTab: document.getElementById("adminApiKeysTab"),
   adminLibrariesTab: document.getElementById("adminLibrariesTab"),
+  adminLibrarySharingTab: document.getElementById("adminLibrarySharingTab"),
   adminDuplicatesTab: document.getElementById("adminDuplicatesTab"),
   adminBackupsTab: document.getElementById("adminBackupsTab"),
   adminOptimizerTab: document.getElementById("adminOptimizerTab"),
@@ -452,6 +453,7 @@ const els = {
   adminAccountsPage: document.getElementById("adminAccountsPage"),
   adminApiKeysPage: document.getElementById("adminApiKeysPage"),
   adminLibrariesPage: document.getElementById("adminLibrariesPage"),
+  adminLibrarySharingPage: document.getElementById("adminLibrarySharingPage"),
   adminDuplicatesPage: document.getElementById("adminDuplicatesPage"),
   adminBackupsPage: document.getElementById("adminBackupsPage"),
   adminOptimizerPage: document.getElementById("adminOptimizerPage"),
@@ -669,7 +671,7 @@ let activeWebPlaybackRequest = null;
 let webPlaybackRestartPromise = null;
 let webPlaybackNeedsRenewal = false;
 let webPlaybackSessionId = 0;
-let activePlaybackShuffle = null;
+let activePlaybackSequence = null;
 let webProgressLastReportedAt = 0;
 let webProgressRequest = null;
 let seekEndRecoveryAttempted = false;
@@ -855,6 +857,13 @@ els.adminPanelOverlay.addEventListener("click", (event) => {
 els.adminAccountsTab.addEventListener("click", () => openAdminPanel("accounts"));
 els.adminApiKeysTab.addEventListener("click", () => openAdminPanel("apiKeys"));
 els.adminLibrariesTab.addEventListener("click", () => openAdminPanel("libraries"));
+els.adminLibrarySharingTab.addEventListener("click", () => openAdminPanel("librarySharing"));
+document.getElementById("refreshLibrarySharing").addEventListener("click", () => loadLibrarySharing());
+document.getElementById("createLibraryShare").addEventListener("submit", saveLibraryShare);
+document.getElementById("importLibraryShare").addEventListener("submit", saveLibraryShare);
+window.setInterval(() => {
+  if (!document.hidden && state.user) refreshSharedLibraries().catch(() => {});
+}, 15_000);
 els.adminDuplicatesTab.addEventListener("click", () => openAdminPanel("duplicates"));
 els.adminBackupsTab.addEventListener("click", () => openAdminPanel("backups"));
 els.adminOptimizerTab.addEventListener("click", () => openAdminPanel("optimizer"));
@@ -991,7 +1000,7 @@ els.subtitleSelect.addEventListener("change", savePlaybackPreferencesFromControl
 els.searchSubtitles.addEventListener("click", searchSubtitles);
 els.addSubtitle.addEventListener("click", addSelectedSubtitle);
 els.proTv3dSelect.addEventListener("change", updateProTv3dStatus);
-els.playStream.addEventListener("click", playStream);
+els.playStream.addEventListener("click", () => playStream());
 els.pregenerateHls.addEventListener("click", pregenerateHls);
 els.copyUrl.addEventListener("click", copyStreamUrl);
 els.startWatchTogether.addEventListener("click", startWatchTogether);
@@ -1436,6 +1445,41 @@ async function loadLibrarySidebar(force = false) {
     state.libraries = [];
   }
   renderLibrarySidebar();
+}
+
+async function refreshSharedLibraries() {
+  const session = state.token;
+  const { libraries } = await api("/api/catalog/libraries");
+  if (session !== state.token || !Array.isArray(libraries)) return;
+  if (JSON.stringify(state.libraries) === JSON.stringify(libraries)) return;
+  const previousShares = state.libraries.filter((library) => library.shared);
+  const shares = libraries.filter((library) => library.shared);
+  state.libraries = libraries;
+  renderLibrarySidebar();
+  const route = navigation.readRoute();
+  updateLibrarySidebarSelection(route);
+  if (JSON.stringify(previousShares) === JSON.stringify(shares)) return;
+
+  libraryViewCache.clear();
+  state.homeCache.clear();
+  const isUnavailable = (key) => isSharedLibrary(key) && !shares.some((library) => library.key === key);
+  if (isUnavailable(state.selected?.mediaType)) closeDetails();
+  if (isUnavailable(route.libraryKey)) {
+    navigation.navigate(navigation.homePath(state.homeMode), { replace: true });
+    await loadHome();
+  } else if (state.currentView === "home") {
+    await loadHome();
+  } else if (state.currentView === "search") {
+    await search();
+  } else if (state.currentView === "history") {
+    await openHistoryView();
+  } else if (route.libraryKey && isSharedLibrary(route.libraryKey)) {
+    await renderRoute(route);
+  }
+}
+
+function isSharedLibrary(key) {
+  return /^shared~[a-f0-9]{25}$/.test(key || "");
 }
 
 function renderLibrarySidebar() {
@@ -2210,9 +2254,7 @@ async function openDetails(item, detailOptions = {}) {
   }
 
   state.selected = item;
-  state.selectedPlaybackShuffle = detailOptions.shuffle && isShufflePlayableItem(item)
-    ? createPlaybackShuffle(item, detailOptions.shuffleItems)
-    : null;
+  state.selectedPlaybackSequence = detailOptions.playbackSequence || null;
   state.options = null;
   els.copyStatus.textContent = "";
   hideManualCopyUrl();
@@ -2292,7 +2334,7 @@ async function openDetails(item, detailOptions = {}) {
 
   loadMetadata(item);
 
-  if (!isPlaybackReady()) {
+  if (!isPlaybackReady() && !isSharedLibrary(item.mediaType)) {
     const progress = await api(`/api/progress/${item.mediaType}/${item.id}`).catch(() => null);
     state.selected = {
       ...state.selected,
@@ -2454,9 +2496,11 @@ async function openSeasonView(mediaType, showId, seasonNumber, options = {}) {
     title: show.name,
     subtitle: season.name || defaultSeasonTitle(season.season),
     actions: [
-      ...(hasPermission("canManageMetadata") ? [{ label: "Match show", onClick: () => rematchShowMetadata(mediaType, show) }] : []),
-      ...(hasPermission("canManageMetadata") ? [{ label: "Edit poster", onClick: () => openSeriesPosterEditor(mediaType, show) }] : []),
-      ...(hasPermission("canManageMetadata") ? [{ label: "Refresh season posters", onClick: (event) => refreshSeasonArtwork(mediaType, show, event.currentTarget, seasonNumber) }] : []),
+      ...(!isSharedLibrary(mediaType) && hasPermission("canManageMetadata") ? [
+        { label: "Match show", onClick: () => rematchShowMetadata(mediaType, show) },
+        { label: "Edit poster", onClick: () => openSeriesPosterEditor(mediaType, show) },
+        { label: "Refresh season posters", onClick: (event) => refreshSeasonArtwork(mediaType, show, event.currentTarget, seasonNumber) }
+      ] : []),
       ...(state.user && !state.libraryViewToken ? [{ label: seasonWatchedActionLabel(season), onClick: (event) => markSeasonWatched(mediaType, show, season, event.currentTarget) }] : []),
       { label: "Show", onClick: () => openShowView(mediaType, showId) }
     ],
@@ -2482,9 +2526,11 @@ async function openShowView(mediaType, showId, options = {}) {
     title: show.name,
     subtitle: `${show.seasons.length} seasons`,
     actions: [
-      ...(hasPermission("canManageMetadata") ? [{ label: "Match show", onClick: () => rematchShowMetadata(mediaType, show) }] : []),
-      ...(hasPermission("canManageMetadata") ? [{ label: "Edit poster", onClick: () => openSeriesPosterEditor(mediaType, show) }] : []),
-      ...(hasPermission("canManageMetadata") ? [{ label: "Refresh season posters", onClick: (event) => refreshSeasonArtwork(mediaType, show, event.currentTarget) }] : []),
+      ...(!isSharedLibrary(mediaType) && hasPermission("canManageMetadata") ? [
+        { label: "Match show", onClick: () => rematchShowMetadata(mediaType, show) },
+        { label: "Edit poster", onClick: () => openSeriesPosterEditor(mediaType, show) },
+        { label: "Refresh season posters", onClick: (event) => refreshSeasonArtwork(mediaType, show, event.currentTarget) }
+      ] : []),
       { label: "Random episode", onClick: () => openRandomEpisode(mediaType, show) }
     ],
     content: fragment
@@ -2644,32 +2690,45 @@ function openRandomEpisode(mediaType, show) {
 
   const shuffleItems = episodes.map((episode) => episodeItem(mediaType, show, episode));
   const episode = shuffleItems[Math.floor(Math.random() * shuffleItems.length)];
-  openDetails(episode, { shuffle: true, shuffleItems });
+  openDetails(episode, { playbackSequence: { mode: "shuffle", items: shuffleItems } });
 }
 
-async function openRandomCollectionItem(mediaType, folder, button = null) {
-  const originalLabel = button && button.textContent;
-  if (button) {
-    button.disabled = true;
-    button.textContent = "Choosing...";
-  }
+async function loadFolderPlaybackItem(mediaType, folder, mode, currentId) {
+  const recent = mode === "recent";
+  const endpoint = recent ? "recent-item" : "random-item";
+  const params = new URLSearchParams({ folder });
+  if (currentId) params.set(recent ? "after" : "exclude", currentId);
+  const response = await api(`/api/catalog/libraries/${encodeURIComponent(mediaType)}/${endpoint}?${params.toString()}`);
+  return response.item;
+}
+
+async function openFolderPlayback(mediaType, folder, mode, button) {
+  const view = state.libraryView;
+  const originalLabel = button.textContent;
+  button.disabled = true;
+  button.textContent = mode === "recent" ? "Loading..." : "Choosing...";
   try {
-    const params = new URLSearchParams({ folder });
-    const response = await api(`/api/catalog/libraries/${encodeURIComponent(mediaType)}/random-item?${params.toString()}`);
-    if (!response.item) {
-      if (button) button.textContent = "No videos";
+    const item = await loadFolderPlaybackItem(mediaType, folder, mode);
+    if (state.libraryView !== view) {
       return;
     }
-    await openDetails(response.item, { shuffle: true });
-  } catch (err) {
-    if (button) button.textContent = "Try again";
-  } finally {
-    if (button) {
-      window.setTimeout(() => {
-        button.disabled = false;
-        button.textContent = originalLabel;
-      }, 1200);
+    if (!item) {
+      button.textContent = "No videos";
+      return;
     }
+    const playbackSequence = { mode };
+    await openDetails(item, { playbackSequence });
+    if (mode === "recent" && state.libraryView === view && isSelectedKey(mediaKey(item))
+      && state.selectedPlaybackSequence === playbackSequence) {
+      await playStream({ fromStart: true });
+    }
+  } catch (err) {
+    button.textContent = "Try again";
+  } finally {
+    window.setTimeout(() => {
+      button.disabled = false;
+      button.textContent = originalLabel;
+    }, 1200);
   }
 }
 
@@ -2715,10 +2774,8 @@ async function openLibraryView(libraryKey, title, folder = "", options = {}) {
 
   const section = document.createElement("section");
   section.className = "library-results";
-  const controls = libraryViewControls();
-  if (folder && libraryKey === "yt-dlp") {
-    controls.classList.add("hidden");
-  }
+  const isYtDlp = libraryKey === "yt-dlp";
+  const controls = libraryViewControls(isYtDlp);
   const grid = document.createElement("div");
   grid.className = "grid";
   const status = document.createElement("p");
@@ -2731,8 +2788,11 @@ async function openLibraryView(libraryKey, title, folder = "", options = {}) {
     title: folder ? catalogFolderName(folder) : title,
     subtitle: "Loading...",
     actions: [
-      ...(folder && libraryKey === "yt-dlp" && !state.libraryViewToken
-        ? [{ label: "Random video", onClick: (event) => openRandomCollectionItem(libraryKey, folder, event.currentTarget) }]
+      ...(folder && isYtDlp && !state.libraryViewToken
+        ? [
+          { label: "Play Recently Released", onClick: (event) => openFolderPlayback(libraryKey, folder, "recent", event.currentTarget) },
+          { label: "Random video", onClick: (event) => openFolderPlayback(libraryKey, folder, "shuffle", event.currentTarget) }
+        ]
         : []),
       ...(folder ? [{ label: "Back", onClick: () => openLibraryView(libraryKey, state.libraryView && state.libraryView.title || title, parentFolderPath(folder), { restore: true }) }] : [])
     ],
@@ -2766,13 +2826,13 @@ async function openLibraryView(libraryKey, title, folder = "", options = {}) {
   await loadNextLibraryPage();
 }
 
-function libraryViewControls() {
+function libraryViewControls(isYtDlp) {
   const controls = document.createElement("div");
   controls.className = "library-view-controls";
   controls.innerHTML = `
     <div class="segmented-control library-sort-control">
       <button class="active" type="button" data-sort="alpha">Alphabetical</button>
-      <button type="button" data-sort="recent">Recently Added</button>
+      <button type="button" data-sort="recent">${isYtDlp ? "Recently Released" : "Recently Added"}</button>
     </div>
     <div class="segmented-control library-filter-control hidden">
       <button class="active" type="button" data-filter="all">All</button>
@@ -3151,6 +3211,9 @@ function showAdminPage(page) {
   if (page === "settings" && !hasPermission("canManageSettings")) {
     page = firstAllowedAdminPage();
   }
+  if (page === "librarySharing" && !isAdminMode()) {
+    page = firstAllowedAdminPage();
+  }
   if (page === "duplicates" && !hasPermission("canManageMetadata")) {
     page = firstAllowedAdminPage();
   }
@@ -3182,6 +3245,7 @@ function showAdminPage(page) {
     accounts: els.adminAccountsPage,
     apiKeys: els.adminApiKeysPage,
     libraries: els.adminLibrariesPage,
+    librarySharing: els.adminLibrarySharingPage,
     duplicates: els.adminDuplicatesPage,
     backups: els.adminBackupsPage,
     optimizer: els.adminOptimizerPage,
@@ -3199,6 +3263,7 @@ function showAdminPage(page) {
   els.adminAccountsTab.classList.toggle("hidden", !hasPermission("canManageUsers"));
   els.adminApiKeysTab.classList.toggle("hidden", !hasPermission("canManageApiKeys"));
   els.adminLibrariesTab.classList.toggle("hidden", !canViewLibraryAdmin());
+  els.adminLibrarySharingTab.classList.toggle("hidden", !isAdminMode());
   els.adminDuplicatesTab.classList.toggle("hidden", !hasPermission("canManageMetadata"));
   els.adminBackupsTab.classList.toggle("hidden", !hasPermission("canManageBackups"));
   els.adminOptimizerTab.classList.toggle("hidden", !hasPermission("canManageOptimizer"));
@@ -3217,6 +3282,8 @@ function showAdminPage(page) {
     loadApiKeys();
   } else if (page === "libraries") {
     loadLibraryManager();
+  } else if (page === "librarySharing") {
+    loadLibrarySharing();
   } else if (page === "duplicates") {
     loadDuplicates();
   } else if (page === "backups") {
@@ -3657,6 +3724,7 @@ function setAdminNavState(page) {
     accounts: els.adminAccountsTab,
     apiKeys: els.adminApiKeysTab,
     libraries: els.adminLibrariesTab,
+    librarySharing: els.adminLibrarySharingTab,
     duplicates: els.adminDuplicatesTab,
     backups: els.adminBackupsTab,
     optimizer: els.adminOptimizerTab,
@@ -3677,6 +3745,115 @@ function setAdminNavState(page) {
       tab.removeAttribute("aria-current");
     }
   });
+}
+
+async function loadLibrarySharing() {
+  const status = document.getElementById("librarySharingStatus");
+  status.textContent = "Loading shares…";
+  try {
+    const data = await api("/api/admin/library-sharing");
+    const form = document.getElementById("createLibraryShare");
+    if (!form.elements.origin.value) form.elements.origin.value = window.location.origin;
+    const choices = document.getElementById("shareLibraryChoices");
+    const selected = new Set(new FormData(form).getAll("libraryKeys"));
+    choices.replaceChildren(...data.localLibraries.map((library) => {
+      const label = document.createElement("label");
+      label.className = "library-view-library-option";
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.name = "libraryKeys";
+      input.value = library.key;
+      input.checked = selected.has(library.key);
+      label.append(input, document.createTextNode(library.title));
+      return label;
+    }));
+    if (!data.localLibraries.length) choices.textContent = "There are no local libraries to share.";
+    form.querySelector("button[type=submit]").disabled = data.localLibraries.length === 0;
+    renderLibraryShares("outgoing", data.outgoing);
+    renderLibraryShares("incoming", data.incoming);
+    status.textContent = "";
+  } catch (err) {
+    status.textContent = err.message || "Could not load shared libraries.";
+  }
+}
+
+function renderLibraryShares(direction, shares) {
+  const list = document.getElementById(`${direction}LibraryShares`);
+  list.replaceChildren();
+  if (!shares.length) {
+    const empty = document.createElement("p");
+    empty.className = "status";
+    empty.textContent = direction === "outgoing" ? "No libraries shared yet." : "No shared libraries added yet.";
+    list.appendChild(empty);
+  }
+  for (const share of shares) {
+    const stateLabel = direction === "outgoing"
+      ? (share.connected ? "Connected" : "Waiting for another server")
+      : { online: "Online", offline: "Offline", revoked: "Revoked by host", disconnecting: "Disconnecting when the host is reachable" }[share.status];
+    const cardElement = document.createElement("section");
+    cardElement.className = "library-manager-card";
+    cardElement.innerHTML = `
+      <div class="library-manager-heading">
+        <div>
+          <h3>${escapeHtml(share.name)}</h3>
+          <p class="library-path">${escapeHtml(stateLabel)}</p>
+          <p class="library-path">${escapeHtml(share.libraries.map((library) => library.available === false ? `${library.title} (offline)` : library.title).join(", "))}</p>
+        </div>
+        <div class="library-card-actions">
+          ${share.url ? '<button type="button" class="secondary-button compact-button" data-action="copy">Copy URL</button>' : ""}
+          <button type="button" class="secondary-button compact-button" data-action="rename">Rename</button>
+          <button type="button" class="secondary-button compact-button" data-action="revoke">Revoke</button>
+        </div>
+      </div>
+    `;
+    cardElement.querySelector('[data-action="copy"]')?.addEventListener("click", () => copyText(share.url));
+    cardElement.querySelector('[data-action="rename"]').addEventListener("click", () => changeLibraryShare(direction, share, "PUT"));
+    cardElement.querySelector('[data-action="revoke"]').addEventListener("click", () => changeLibraryShare(direction, share, "DELETE"));
+    list.appendChild(cardElement);
+  }
+}
+
+async function saveLibraryShare(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const data = new FormData(form);
+  const outgoing = form.id === "createLibraryShare";
+  const body = outgoing
+    ? { name: data.get("name"), origin: data.get("origin"), libraryKeys: data.getAll("libraryKeys") }
+    : { name: data.get("name"), url: data.get("url") };
+  const button = form.querySelector("button[type=submit]");
+  const status = document.getElementById("librarySharingStatus");
+  button.disabled = true;
+  status.textContent = outgoing ? "Creating share…" : "Connecting to the sharing server…";
+  try {
+    await api(`/api/admin/library-sharing/${outgoing ? "outgoing" : "incoming"}`, state.token, {
+      method: "POST", body: JSON.stringify(body)
+    });
+    form.reset();
+    await loadLibrarySharing();
+    if (!outgoing) await refreshSharedLibraries();
+    status.textContent = outgoing ? "Share URL ready to copy." : "Shared libraries added.";
+  } catch (err) {
+    status.textContent = err.message || "Could not save the share.";
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function changeLibraryShare(direction, share, method) {
+  const name = method === "PUT" ? window.prompt("Share name", share.name)?.trim() : null;
+  if (method === "PUT" && (!name || name === share.name)) return;
+  if (method === "DELETE" && !window.confirm(`Revoke “${share.name}”?`)) return;
+  const status = document.getElementById("librarySharingStatus");
+  try {
+    await api(`/api/admin/library-sharing/${direction}/${encodeURIComponent(share.id)}`, state.token, {
+      method, ...(name && { body: JSON.stringify({ name }) })
+    });
+    await loadLibrarySharing();
+    await refreshSharedLibraries();
+  } catch (err) {
+    status.textContent = err.message || "Could not update the share.";
+  }
 }
 
 function accountPermissionsFromForm() {
@@ -7259,6 +7436,8 @@ function tvBasePath(mediaType) {
 }
 
 function libraryTitle(mediaType) {
+  const library = state.libraries.find(({ key }) => key === mediaType);
+  if (library) return library.title;
   const row = state.homeData && state.homeData.rows
     ? state.homeData.rows.find((entry) => entry.key === mediaType)
     : null;
@@ -8029,18 +8208,19 @@ function canAccessLiveTv() {
 
 function updateDetailsAdminControls() {
   const signedIn = Boolean(state.user);
-  const canManageMetadata = hasPermission("canManageMetadata");
+  const shared = isSharedLibrary(state.selected?.mediaType);
+  const canManageMetadata = !shared && hasPermission("canManageMetadata");
   const image = Boolean(state.selected && state.selected.itemType === "image");
   const libraryView = Boolean(state.libraryViewToken);
   els.editPoster.classList.toggle("hidden", image || !canManageMetadata);
-  els.pregenerateHls.classList.toggle("hidden", image || !isAdminMode());
+  els.pregenerateHls.classList.toggle("hidden", image || shared || !isAdminMode());
   els.rematchMetadata.classList.toggle("hidden", image || !canManageMetadata);
   els.markWatched.classList.toggle("hidden", image || !signedIn);
   els.removeOnDeck.classList.toggle("hidden", image || !signedIn || !selectedItemIsOnDeck());
   els.playStream.classList.toggle("hidden", image || libraryView);
   els.copyUrl.classList.toggle("hidden", !hasPermission("canCopyStreamUrls"));
-  els.startWatchTogether.classList.toggle("hidden", image || !hasPermission("canCopyStreamUrls"));
-  els.toggleFilePath.closest(".file-path-block").classList.toggle("hidden", libraryView);
+  els.startWatchTogether.classList.toggle("hidden", image || shared || !hasPermission("canCopyStreamUrls"));
+  els.toggleFilePath.closest(".file-path-block").classList.toggle("hidden", libraryView || shared);
   els.copyUrl.textContent = image ? "Copy image URL" : "Copy URL";
   for (const select of [els.audioSelect, els.qualitySelect, els.subtitleSelect]) {
     select.closest("label").classList.toggle("hidden", image || libraryView);
@@ -8051,7 +8231,7 @@ function updateDetailsAdminControls() {
 }
 
 function updatePlaybackControls() {
-  const disabled = !isPlaybackReady();
+  const disabled = !isPlaybackReady() && !isSharedLibrary(state.selected?.mediaType);
   for (const button of [els.playStream, els.copyUrl, els.pregenerateHls, els.startWatchTogether]) {
     button.disabled = disabled;
     button.title = disabled ? playbackDisabledMessage() : "";
@@ -8522,7 +8702,7 @@ async function copyStreamUrl() {
     els.copyStatus.textContent = "Your account cannot copy playback URLs.";
     return;
   }
-  if (!isPlaybackReady()) {
+  if (!isPlaybackReady() && !isSharedLibrary(state.selected.mediaType)) {
     els.copyStatus.textContent = playbackDisabledMessage();
     return;
   }
@@ -8533,17 +8713,19 @@ async function copyStreamUrl() {
   }
 
   let copyToken;
+  let playbackBaseUrl;
   try {
     const result = await api(`/api/catalog/${encodeURIComponent(state.selected.mediaType)}/${encodeURIComponent(state.selected.id)}/copy-token`, state.token, {
       method: "POST"
     });
     copyToken = result.playbackToken;
+    playbackBaseUrl = result.playbackBaseUrl;
   } catch (err) {
     els.copyStatus.textContent = err.message || "Could not create a playback URL.";
     return;
   }
 
-  const url = selectedStreamUrl({ surface: "copy", playbackToken: copyToken, includeProTv3d: true, resumeSeconds });
+  const url = selectedStreamUrl({ surface: "copy", playbackToken: copyToken, playbackBaseUrl, includeProTv3d: true, resumeSeconds });
   if (!url) {
     return;
   }
@@ -9452,7 +9634,7 @@ async function searchWatchTogetherQueueMedia(event) {
 }
 
 function catalogBrowserSearchResults(results) {
-  return (results || []).filter((item) => item && item.id && item.mediaType
+  return (results || []).filter((item) => item && item.id && item.mediaType && !isSharedLibrary(item.mediaType)
     && !["image", "image-folder", "media-folder", "playlist"].includes(item.itemType)).slice(0, 60);
 }
 
@@ -9888,16 +10070,17 @@ function hideManualCopyUrl() {
   els.manualCopyBar.classList.add("hidden");
 }
 
-async function playStream() {
+async function playStream({ fromStart = false } = {}) {
   if (!state.selected) {
     return;
   }
-  if (!isPlaybackReady()) {
+  if (!isPlaybackReady() && !isSharedLibrary(state.selected.mediaType)) {
     els.copyStatus.textContent = playbackDisabledMessage();
     return;
   }
 
-  const resumeSeconds = await selectedResumeSeconds("play");
+  const playbackSequence = state.selectedPlaybackSequence;
+  const resumeSeconds = fromStart ? 0 : await selectedResumeSeconds("play");
   if (resumeSeconds === null) {
     return;
   }
@@ -9923,12 +10106,11 @@ async function playStream() {
     } : null,
     resumeSeconds,
     skipMarkers: state.options && state.options.skipMarkers || [],
-    errorMessage: "Playback failed. Try pre-generating HLS or check the stream logs.",
-    fallbackUrl: fallbackWebPlayerUrl(),
-    autoAdvance: Boolean(state.options && state.options.nextItem) || Boolean(state.selectedPlaybackShuffle),
-    hasSequentialNext: Boolean(state.options && state.options.nextItem),
+    errorMessage: isSharedLibrary(state.selected.mediaType) ? "The shared stream could not be played." : "Playback failed. Try pre-generating HLS or check the stream logs.",
+    fallbackUrl: isSharedLibrary(state.selected.mediaType) ? null : fallbackWebPlayerUrl(),
+    autoAdvance: Boolean(playbackSequence || state.options?.nextItem),
     nextItem: state.options && state.options.nextItem || null,
-    shuffle: state.selectedPlaybackShuffle,
+    playbackSequence,
     hlsOptions: {
       lowLatencyMode: false,
       backBufferLength: 90
@@ -9958,13 +10140,10 @@ async function openWebPlayer(url, options = {}) {
       audioOnly: Boolean(options.audioOnly),
       showId: options.showId || null,
       shuffleCollection: shuffleCollectionForItem(options),
-      hasSequentialNext: Boolean(options.hasSequentialNext),
       nextItem: options.nextItem || null
     }
     : null;
-  activePlaybackShuffle = options.shuffle && isShufflePlayableItem(activePlaybackMedia)
-    ? createPlaybackShuffle(activePlaybackMedia, options.shuffle.items)
-    : null;
+  activePlaybackSequence = options.playbackSequence || null;
   webProgressLastReportedAt = 0;
   resetVideoEndTracking();
   const resumeSeconds = Math.max(0, Number(options.resumeSeconds) || 0);
@@ -10268,8 +10447,8 @@ function closePlayer(options = {}) {
   activePlaybackMedia = null;
   activeWebPlaybackRequest = null;
   webPlaybackNeedsRenewal = false;
-  activePlaybackShuffle = null;
-  state.selectedPlaybackShuffle = null;
+  activePlaybackSequence = null;
+  state.selectedPlaybackSequence = null;
   updateVideoShuffleControl();
   webProgressLastReportedAt = 0;
   resetVideoEndTracking();
@@ -10363,14 +10542,15 @@ function restartWebPlayback() {
       };
     }
 
+    const playbackSequence = activePlaybackSequence;
     await openWebPlayer(freshUrl, {
       ...request.options,
       resumeSeconds: 0,
       autoplay: true,
       skipMarkers: freshOptions.skipMarkers || request.options.skipMarkers,
-      autoAdvance: Boolean(freshOptions.nextItem) || Boolean(request.options.shuffle),
+      autoAdvance: Boolean(playbackSequence || freshOptions.nextItem),
       nextItem: freshOptions.nextItem || null,
-      hasSequentialNext: Boolean(freshOptions.nextItem)
+      playbackSequence
     });
     return true;
   })().catch((err) => {
@@ -11083,21 +11263,11 @@ function updateVideoPlayerControls() {
   }
 }
 
-function createPlaybackShuffle(item, items = []) {
-  return {
-    enabled: true,
-    mediaType: item.mediaType,
-    showId: item.showId || null,
-    shuffleCollection: shuffleCollectionForItem(item),
-    items: Array.isArray(items) ? items : []
-  };
-}
-
 function updateVideoShuffleControl() {
   const available = Boolean(isShufflePlayableItem(activePlaybackMedia)
     && !activePlaybackMedia.audioOnly
     && !watchTogetherSession);
-  const enabled = available && Boolean(activePlaybackShuffle && activePlaybackShuffle.enabled);
+  const enabled = available && activePlaybackSequence?.mode === "shuffle";
   els.videoShuffle.classList.toggle("hidden", !available);
   els.videoShuffle.classList.toggle("active", enabled);
   els.videoShuffle.setAttribute("aria-pressed", enabled ? "true" : "false");
@@ -11107,20 +11277,21 @@ function updateVideoShuffleControl() {
 }
 
 async function toggleVideoShuffle() {
-  if (!isShufflePlayableItem(activePlaybackMedia) || watchTogetherSession) {
+  const media = activePlaybackMedia;
+  if (!isShufflePlayableItem(media) || watchTogetherSession) {
     return;
   }
 
-  if (activePlaybackShuffle && activePlaybackShuffle.enabled) {
-    activePlaybackShuffle = null;
-    els.webPlayer.dataset.autoAdvance = activePlaybackMedia.hasSequentialNext ? "true" : "false";
+  if (activePlaybackSequence?.mode === "shuffle") {
+    activePlaybackSequence = null;
+    els.webPlayer.dataset.autoAdvance = media.nextItem ? "true" : "false";
     updateVideoShuffleControl();
     return;
   }
 
-  const collection = shuffleCollectionForItem(activePlaybackMedia);
+  const collection = shuffleCollectionForItem(media);
   if (collection) {
-    activePlaybackShuffle = createPlaybackShuffle(activePlaybackMedia);
+    activePlaybackSequence = { mode: "shuffle" };
     els.webPlayer.dataset.autoAdvance = "true";
     updateVideoShuffleControl();
     return;
@@ -11129,47 +11300,42 @@ async function toggleVideoShuffle() {
   els.videoShuffle.disabled = true;
   els.videoShuffle.title = "Loading episodes...";
   try {
-    const show = await api(`${tvBasePath(activePlaybackMedia.mediaType)}/${activePlaybackMedia.showId}`);
+    const show = await api(`${tvBasePath(media.mediaType)}/${media.showId}`);
+    if (activePlaybackMedia !== media) {
+      return;
+    }
     const items = (show.seasons || [])
       .flatMap((season) => season.episodes || [])
-      .map((episode) => episodeItem(activePlaybackMedia.mediaType, show, episode));
+      .map((episode) => episodeItem(media.mediaType, show, episode));
     if (items.length === 0) {
       setPlayerStatus("No episodes are available to shuffle.");
       return;
     }
-    activePlaybackShuffle = createPlaybackShuffle(activePlaybackMedia, items);
+    activePlaybackSequence = { mode: "shuffle", items };
     els.webPlayer.dataset.autoAdvance = "true";
   } catch (err) {
-    setPlayerStatus("The episode list could not be loaded for shuffle.");
+    if (activePlaybackMedia === media) setPlayerStatus("The episode list could not be loaded for shuffle.");
   } finally {
     els.videoShuffle.disabled = false;
     updateVideoShuffleControl();
   }
 }
 
-async function randomShuffleItem(currentId) {
-  if (!activePlaybackShuffle || !activePlaybackShuffle.enabled) {
-    return null;
+async function nextPlaybackItem(media, sequence) {
+  if (!media || !sequence) {
+    return media?.nextItem || null;
   }
-  const collection = shuffleCollectionForItem(activePlaybackShuffle);
+  const collection = shuffleCollectionForItem(media);
   if (collection) {
-    const params = new URLSearchParams({ folder: collection.id });
-    if (currentId) params.set("exclude", currentId);
-    try {
-      const response = await api(`/api/catalog/libraries/${encodeURIComponent(activePlaybackShuffle.mediaType)}/random-item?${params.toString()}`);
-      return response.item || null;
-    } catch (err) {
-      setPlayerStatus("The next random video could not be loaded.");
-      return null;
-    }
+    return loadFolderPlaybackItem(media.mediaType, collection.id, sequence.mode, media.mediaId);
   }
-  const items = activePlaybackShuffle.items || [];
+  const items = sequence.items || [];
   const candidates = items.length > 1
-    ? items.filter((item) => item.id !== currentId)
+    ? items.filter((item) => item.id !== media.mediaId)
     : items;
   return candidates.length > 0
     ? candidates[Math.floor(Math.random() * candidates.length)]
-    : null;
+    : media.nextItem;
 }
 
 function normalizeSkipMarkers(markers) {
@@ -11687,9 +11853,10 @@ async function handleWebPlayerEnded() {
   const endedSessionId = webPlaybackSessionId;
   const roomDuration = Number(watchTogetherSession && watchTogetherSession.room && watchTogetherSession.room.durationSeconds) || 0;
   const expectedDuration = Math.max(Number.isFinite(duration) ? duration : 0, roomDuration);
+  const requiredEndPlayback = Math.min(5, expectedDuration / 2);
   const reachedEnd = expectedDuration > 0
-    && Number(els.webPlayer.currentTime) >= expectedDuration - 5;
-  const videoEndConfirmed = videoEndSkipRequested || (videoNaturalEndSeconds >= 5 && reachedEnd);
+    && Number(els.webPlayer.currentTime) >= expectedDuration - requiredEndPlayback;
+  const videoEndConfirmed = videoEndSkipRequested || (videoNaturalEndSeconds >= requiredEndPlayback && reachedEnd);
   if ((watchTogetherSession || activePlaybackMedia && !activePlaybackMedia.audioOnly)
     && !videoEndConfirmed) {
     if (!seekEndRecoveryAttempted) {
@@ -11720,19 +11887,22 @@ async function handleWebPlayerEnded() {
   webPlaybackNeedsRenewal = Boolean(activeWebPlaybackRequest);
   await reportWebPlaybackProgress(true);
   await refreshSelectedProgress().catch(() => null);
-  if (webPlaybackSessionId !== endedSessionId) {
+  if (webPlaybackSessionId !== endedSessionId || els.webPlayer.dataset.autoAdvance !== "true" || autoAdvanceInFlight) {
     return;
   }
-  const shuffle = activePlaybackShuffle && activePlaybackShuffle.enabled
-    ? { ...activePlaybackShuffle, items: [...activePlaybackShuffle.items] }
-    : null;
-  const shuffledItem = els.webPlayer.dataset.autoAdvance === "true"
-    ? await randomShuffleItem(activePlaybackMedia && activePlaybackMedia.mediaId)
-    : null;
-  const nextItem = shuffledItem || (els.webPlayer.dataset.autoAdvance === "true"
-    ? activePlaybackMedia && activePlaybackMedia.nextItem
-    : null);
-  if (!nextItem || autoAdvanceInFlight) {
+  const playbackSequence = activePlaybackSequence;
+  let nextItem;
+  try {
+    nextItem = await nextPlaybackItem(activePlaybackMedia, playbackSequence);
+  } catch (err) {
+    if (webPlaybackSessionId === endedSessionId && activePlaybackSequence === playbackSequence) {
+      setPlayerStatus(playbackSequence?.mode === "shuffle"
+        ? "The next random video could not be loaded."
+        : "The next video could not be loaded.");
+    }
+    return;
+  }
+  if (!nextItem || webPlaybackSessionId !== endedSessionId || activePlaybackSequence !== playbackSequence || autoAdvanceInFlight) {
     return;
   }
 
@@ -11742,12 +11912,16 @@ async function handleWebPlayerEnded() {
       ? state.selected.posterUrl || state.selected.thumbnailUrl || null
       : null;
     closePlayer();
+    const transitionSessionId = webPlaybackSessionId;
     await openDetails({
       ...nextItem,
       category: libraryTitle(nextItem.mediaType),
       posterUrl: nextItem.posterUrl || currentArtwork
-    }, { shuffle: Boolean(shuffle), shuffleItems: shuffle && shuffle.items });
-    await playStream();
+    }, { playbackSequence });
+    if (webPlaybackSessionId === transitionSessionId && isSelectedKey(mediaKey(nextItem))
+      && state.selectedPlaybackSequence === playbackSequence) {
+      await playStream({ fromStart: playbackSequence?.mode === "recent" });
+    }
   } finally {
     autoAdvanceInFlight = false;
   }
@@ -11823,13 +11997,15 @@ function selectedStreamUrl(options = {}) {
     return null;
   }
 
+  const base = options.playbackBaseUrl || state.options?.playbackBaseUrl
+    || `/api/${surface === "web" ? "web-streams" : "streams"}/${state.selected.mediaType}/${state.selected.id}`;
   if (state.selected.itemType === "image") {
-    const imageUrl = new URL(`/api/${surface === "web" ? "web-streams" : "streams"}/${state.selected.mediaType}/${state.selected.id}/image`, window.location.origin);
+    const imageUrl = new URL(`${base}/image`, window.location.origin);
     imageUrl.searchParams.set("playbackToken", playbackToken);
     return imageUrl;
   }
 
-  const url = new URL(`/api/${surface === "web" ? "web-streams" : "streams"}/${state.selected.mediaType}/${state.selected.id}/master.m3u8`, window.location.origin);
+  const url = new URL(`${base}/master.m3u8`, window.location.origin);
   url.searchParams.set("audio", els.audioSelect.value);
   url.searchParams.set("subtitle", els.subtitleSelect.value);
   url.searchParams.set("audioChannels", selectedAudioChannels());

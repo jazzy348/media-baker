@@ -3,6 +3,7 @@ const REDACTED_QUERY_KEYS = new Set([
   "sharetoken",
   "authtoken",
   "apikey",
+  "api_key",
   "viewtoken",
   "playbacksecret",
   "playbacktoken"

@@ -3,14 +3,16 @@ const fs = require("fs/promises");
 const path = require("path");
 const crypto = require("crypto");
 const logger = require("../utils/logger");
+const { atomicWriteFile } = require("../utils/atomicFile");
 const {
   cookieArgsForUrl,
   cookieCount,
   cookieFilePath,
-  isYoutubeUrl,
   sanitiseYoutubeCookies
 } = require("../utils/ytdlpCookies");
-const { ytdlpRuntimeArgs } = require("../utils/ytdlpRuntime");
+const { YTDLP_BASE_ARGS, ytdlpUrlArgs } = require("../utils/ytdlpRuntime");
+const { isYoutubeUrl, validInputUrl } = require("../utils/ytdlpUrls");
+const { DOWNLOAD_STAGING_DIRECTORY, VALIDATION_MARKER, VALIDATION_FAILURE_FILE } = require("../utils/ytdlpDownloadValidation");
 
 const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const VALIDATION_TTL_MS = 60 * 1000;
@@ -90,9 +92,9 @@ class YtDlpService {
   shutdown() {
     this.stop();
     for (const record of this.downloads.values()) {
-      if (!record.child) continue;
+      if (["complete", "failed"].includes(record.status)) continue;
       record.cancelled = true;
-      record.child.kill("SIGTERM");
+      record.child?.kill("SIGTERM");
     }
   }
 
@@ -109,7 +111,7 @@ class YtDlpService {
       return this.validation;
     }
 
-    const result = await execOutput(this.config.binaryPath, ["--version"], { timeout: 3000 })
+    const result = await execOutput(this.config.binaryPath, [...YTDLP_BASE_ARGS, "--version"], { timeout: 3000 })
       .then((stdout) => ({
         enabled: this.config.enabled,
         ok: true,
@@ -183,7 +185,7 @@ class YtDlpService {
 
     try {
       logger.info(`[yt-dlp] self-update starting path="${this.config.binaryPath}" forced=${force}`);
-      await execOutput(this.config.binaryPath, ["-U"], { timeout: 120000 });
+      await execOutput(this.config.binaryPath, [...YTDLP_BASE_ARGS, "-U"], { timeout: 120000 });
       this.lastUpdateAt = Date.now();
       this.lastUpdateError = null;
       this.lastUpdateMessage = "YT-DLP is up to date.";
@@ -337,17 +339,15 @@ class YtDlpService {
     const archivePath = this.subscriptionArchivePath(subscription);
     await fs.mkdir(path.dirname(archivePath), { recursive: true });
     logger.info(`[yt-dlp] establishing channel baseline id=${subscription.id} channel="${logValue(subscription.title)}"`);
-    await execOutput(this.config.binaryPath, [
+    await execOutput(this.config.binaryPath, ytdlpUrlArgs([
       "--simulate",
-      ...ytdlpRuntimeArgs(),
       "--force-write-archive",
       "--download-archive", archivePath,
       "--playlist-end", "1",
       "--yes-playlist",
       "--no-warnings",
-      ...authenticationArgs,
-      subscription.url
-    ], { timeout: 120000, maxBuffer: 20 * 1024 * 1024 });
+      ...authenticationArgs
+    ], subscription.url), { timeout: 120000, maxBuffer: 20 * 1024 * 1024 });
     await fs.appendFile(archivePath, "", "utf8");
   }
 
@@ -617,32 +617,100 @@ class YtDlpService {
       }
     }
 
-    const args = downloadArgs(
-      this.config.downloadPath,
+    const downloadPath = this.config.downloadPath;
+    const archivePath = subscription ? this.subscriptionArchivePath(subscription) : null;
+    const folderName = subscription?.folderName || channelFolderName;
+    const run = (stage, attemptArchive) => this.runDownload(record, downloadArgs(
+      downloadPath,
       inputUrl,
       allowPlaylist,
       record.isPlaylist,
       record.isLive,
       authenticationArgs,
-      subscription
-        ? {
-            archivePath: this.subscriptionArchivePath(subscription),
-            folderName: subscription.folderName,
-            stopAtExisting: options.stopAtExisting !== false
+      {
+        archivePath: attemptArchive,
+        folderName,
+        stopAtExisting: options.stopAtExisting !== false,
+        stage
+      }
+    ), stage);
+    logger.info(`[yt-dlp] download starting id=${record.id} playlist=${record.isPlaylist} live=${record.isLive} items=${record.items.length} url="${inputUrl}" output="${downloadPath}"`);
+    if (record.isLive) {
+      await run(null, archivePath);
+    } else {
+      await this.downloadWithValidation(record, downloadPath, archivePath, run);
+    }
+    try {
+      await this.finishSuccessfulDownload(record);
+    } catch (err) {
+      throw new Error(`Download completed, but indexing failed: ${err.message}`, { cause: err });
+    }
+    finishDownload(record, "complete", null);
+    logger.info(`[yt-dlp] post-download index complete id=${record.id}`);
+    return record;
+  }
+
+  async downloadWithValidation(record, downloadPath, archivePath, run) {
+    const stageRoot = path.resolve(downloadPath, DOWNLOAD_STAGING_DIRECTORY);
+    await fs.mkdir(stageRoot, { recursive: true });
+    const originalArchive = archivePath ? await fs.readFile(archivePath).catch((err) => {
+      if (err.code === "ENOENT") return "";
+      throw err;
+    }) : null;
+    const retriedItems = new Set();
+    while (!record.cancelled) {
+      const stage = await fs.mkdtemp(path.join(stageRoot, "download-"));
+      try {
+        const attemptArchive = archivePath ? path.join(stage, "archive.txt") : null;
+        if (attemptArchive) {
+          // Preserve the subscription's stopping point across retries.
+          await fs.writeFile(attemptArchive, originalArchive);
+        }
+        try {
+          await run(stage, attemptArchive);
+        } catch (err) {
+          if (record.cancelled) throw err;
+          const failurePath = path.join(stage, VALIDATION_FAILURE_FILE);
+          if (!await fileExists(failurePath)) throw err;
+          const failure = JSON.parse(await fs.readFile(failurePath, "utf8"));
+          if (retriedItems.has(failure.id)) {
+            throw new Error(`Video ${failure.id} failed validation after a fresh download: ${failure.message}`);
           }
-        : channelFolderName
-          ? { folderName: channelFolderName }
-          : null
-    );
-    logger.info(`[yt-dlp] download starting id=${record.id} playlist=${record.isPlaylist} live=${record.isLive} items=${record.items.length} url="${inputUrl}" output="${this.config.downloadPath}"`);
+          retriedItems.add(failure.id);
+          logger.info(`[yt-dlp] validation failed id=${record.id} mediaId=${failure.id} message="${logValue(failure.message)}"; retrying download`);
+          continue;
+        }
+        const archive = attemptArchive ? await fs.readFile(attemptArchive) : null;
+        if (record.cancelled) break;
+        if (archive) await atomicWriteFile(archivePath, archive);
+        return;
+      } finally {
+        await fs.rm(stage, { recursive: true, force: true }).catch((err) => {
+          logger.error(`[yt-dlp] could not remove download staging id=${record.id} message="${logValue(err.message)}"`);
+        });
+      }
+    }
+    throw new Error("YT-DLP download was cancelled.");
+  }
+
+  runDownload(record, args, stage) {
+    if (record.cancelled) throw new Error("YT-DLP download was cancelled.");
     logger.full(`[yt-dlp] command ${this.config.binaryPath} ${args.map(quoteArg).join(" ")}`);
 
     const child = spawn(this.config.binaryPath, args, {
       windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"]
+      stdio: ["ignore", "pipe", "pipe"],
+      env: stage ? {
+        ...process.env,
+        MEDIA_BAKER_VERIFY_NODE: process.execPath,
+        MEDIA_BAKER_VERIFY_SCRIPT: require.resolve("../utils/ytdlpDownloadValidation"),
+        MEDIA_BAKER_VERIFY_STAGE: stage,
+        MEDIA_BAKER_VERIFY_FFMPEG: this.ffmpeg.ffmpegPath
+      } : process.env
     });
     record.status = "downloading";
     record.message = record.isPlaylist ? "Starting playlist download..." : "Starting download...";
+    record.diagnostics = [];
     record.processId = child.pid || null;
     record.child = child;
 
@@ -658,40 +726,24 @@ class YtDlpService {
       child.on("error", (err) => {
         if (settled) return;
         settled = true;
-        finishDownload(record, "failed", err.message);
-        logger.error(`[yt-dlp] download spawn failed id=${record.id} message="${err.message}"`, err);
+        record.child = null;
         reject(err);
       });
-      child.on("close", async (code) => {
+      child.on("close", (code) => {
         if (settled) return;
         settled = true;
         record.child = null;
         stdout.flush();
         stderr.flush();
         if (record.cancelled) {
-          const error = new Error("YT-DLP channel subscription was removed.");
-          finishDownload(record, "failed", error.message);
-          reject(error);
+          reject(new Error("YT-DLP download was cancelled."));
           return;
         }
         if (code !== 0) {
-          const error = new Error(ytdlpFailureMessage(record, code));
-          finishDownload(record, "failed", error.message);
-          logger.error(`[yt-dlp] download failed id=${record.id} code=${code} message="${logValue(error.message)}"`);
-          reject(error);
+          reject(new Error(ytdlpFailureMessage(record, code)));
           return;
         }
-        try {
-          await this.finishSuccessfulDownload(record);
-          finishDownload(record, "complete", null);
-          logger.info(`[yt-dlp] post-download index complete id=${record.id}`);
-          resolve(record);
-        } catch (err) {
-          const message = `Download completed, but indexing failed: ${err.message}`;
-          finishDownload(record, "failed", message);
-          logger.error(`[yt-dlp] post-download reindex failed id=${record.id} message="${err.message}"`, err);
-          reject(new Error(message));
-        }
+        resolve();
       });
     });
   }
@@ -849,6 +901,7 @@ function ytDlpLibrary(settings) {
     rawType: "yt-dlp",
     threeD: false,
     path: settings.downloadPath,
+    ignoredRootDirectory: DOWNLOAD_STAGING_DIRECTORY,
     managed: true,
     noMetadata: true,
     noSubtitles: true,
@@ -890,15 +943,13 @@ function createDownloadRecord(url, userId, overrides = {}) {
 }
 
 async function inspectDownload(binaryPath, url, allowPlaylist, authenticationArgs) {
-  const stdout = await execOutput(binaryPath, [
+  const stdout = await execOutput(binaryPath, ytdlpUrlArgs([
     "--flat-playlist",
     "--dump-single-json",
     "--no-warnings",
-    ...ytdlpRuntimeArgs(),
     allowPlaylist ? "--yes-playlist" : "--no-playlist",
-    ...authenticationArgs,
-    url
-  ], { timeout: 120000, maxBuffer: 20 * 1024 * 1024 });
+    ...authenticationArgs
+  ], url), { timeout: 120000, maxBuffer: 20 * 1024 * 1024 });
   const data = JSON.parse(stdout);
   const hasEntries = Array.isArray(data.entries);
   const entries = hasEntries ? data.entries.filter(Boolean) : [];
@@ -926,15 +977,13 @@ async function inspectDownload(binaryPath, url, allowPlaylist, authenticationArg
 }
 
 async function inspectMedia(binaryPath, url, authenticationArgs) {
-  const stdout = await execOutput(binaryPath, [
+  const stdout = await execOutput(binaryPath, ytdlpUrlArgs([
     "--dump-single-json",
     "--skip-download",
     "--no-warnings",
-    ...ytdlpRuntimeArgs(),
     "--no-playlist",
-    ...authenticationArgs,
-    url
-  ], { timeout: 120000, maxBuffer: 20 * 1024 * 1024 });
+    ...authenticationArgs
+  ], url), { timeout: 120000, maxBuffer: 20 * 1024 * 1024 });
   const data = JSON.parse(stdout);
   return {
     title: data.title || data.fulltitle || data.id || null,
@@ -945,16 +994,14 @@ async function inspectMedia(binaryPath, url, authenticationArgs) {
 }
 
 async function inspectYoutubeChannel(binaryPath, url, authenticationArgs) {
-  const stdout = await execOutput(binaryPath, [
+  const stdout = await execOutput(binaryPath, ytdlpUrlArgs([
     "--flat-playlist",
     "--playlist-end", "1",
     "--dump-single-json",
     "--no-warnings",
-    ...ytdlpRuntimeArgs(),
     "--yes-playlist",
-    ...authenticationArgs,
-    url
-  ], { timeout: 120000, maxBuffer: 20 * 1024 * 1024 });
+    ...authenticationArgs
+  ], url), { timeout: 120000, maxBuffer: 20 * 1024 * 1024 });
   const data = JSON.parse(stdout);
   const extractor = String(data.extractor_key || data.extractor || "").toLowerCase();
   const channelId = String(data.channel_id || data.uploader_id || "").trim();
@@ -982,16 +1029,15 @@ function applyInspection(record, inspection) {
     : "Media information loaded.";
 }
 
-function downloadArgs(downloadPath, url, allowPlaylist, isPlaylist, isLive, authenticationArgs, channelDownload = null) {
-  const outputTemplate = channelDownload
-    ? `${channelDownload.folderName}/%(upload_date>%Y-%m-%d)s - %(title).180B [%(id)s].%(ext)s`
+function downloadArgs(downloadPath, url, allowPlaylist, isPlaylist, isLive, authenticationArgs, options) {
+  const outputTemplate = options.folderName
+    ? `${options.folderName}/%(upload_date>%Y-%m-%d)s - %(title).180B [%(id)s].%(ext)s`
     : isPlaylist
       ? "%(playlist).150B/%(playlist_index)03d - %(title).180B [%(id)s].%(ext)s"
       : "%(title).200B [%(id)s].%(ext)s";
   const args = [
     "--newline",
     "--progress",
-    ...ytdlpRuntimeArgs(),
     allowPlaylist ? "--yes-playlist" : "--no-playlist",
     "--print",
     `before_dl:${ITEM_MARKER}%(id)s\t%(playlist_index|0)s\t%(title)s`,
@@ -1004,11 +1050,20 @@ function downloadArgs(downloadPath, url, allowPlaylist, isPlaylist, isLive, auth
     "-o",
     outputTemplate
   ];
-  if (channelDownload && channelDownload.archivePath) {
-    args.push("--download-archive", channelDownload.archivePath);
-    if (channelDownload.stopAtExisting) {
+  if (options.archivePath) {
+    args.push("--download-archive", options.archivePath);
+    if (options.stopAtExisting) {
       args.push("--break-on-existing", "--break-per-input");
     }
+  }
+  if (options.stage) {
+    const verifier = process.platform === "win32"
+      ? '"%%MEDIA_BAKER_VERIFY_NODE%%" "%%MEDIA_BAKER_VERIFY_SCRIPT%%"'
+      : '"$MEDIA_BAKER_VERIFY_NODE" "$MEDIA_BAKER_VERIFY_SCRIPT"';
+    args.push(
+      "--paths", `temp:${options.stage}`,
+      "--exec", `post_process:${verifier} %(id)q %(filepath)q`
+    );
   }
   if (isLive) {
     args.push(
@@ -1018,14 +1073,26 @@ function downloadArgs(downloadPath, url, allowPlaylist, isPlaylist, isLive, auth
       "--retry-sleep", "fragment:exp=1:20"
     );
   }
-  args.push(...authenticationArgs);
-  args.push(url);
-  return args;
+  return ytdlpUrlArgs([...args, ...authenticationArgs], url);
 }
 
 function updateProgress(record, output) {
   const lines = String(output || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   for (const line of lines) {
+    if (line === VALIDATION_MARKER) {
+      const item = activeDownloadItem(record);
+      record.status = "processing";
+      record.message = "Checking downloaded audio and video...";
+      record.speed = null;
+      record.eta = null;
+      if (item) {
+        item.status = "processing";
+        item.message = record.message;
+        item.speed = null;
+        item.eta = null;
+      }
+      continue;
+    }
     if (line.startsWith(ITEM_MARKER)) {
       const [id, indexValue, ...titleParts] = line.slice(ITEM_MARKER.length).split("\t");
       const item = ensureDownloadItem(record, {
@@ -1034,6 +1101,7 @@ function updateProgress(record, output) {
         title: titleParts.join("\t") || `Item ${record.items.length + 1}`
       });
       record.activeItemId = item.id;
+      record.status = "downloading";
       item.status = "downloading";
       item.message = "Starting download...";
       record.message = `Downloading ${item.title}`;
@@ -1192,22 +1260,6 @@ function isYoutubeChannelUrl(value) {
   } catch (err) {
     return false;
   }
-}
-
-function validInputUrl(value) {
-  const supplied = String(value || "").trim();
-  const markdownLink = supplied.match(/^\[[^\]]*\]\((https?:\/\/[^\s)]+)\)$/i);
-  const inputUrl = markdownLink ? markdownLink[1] : supplied.replace(/^<(https?:\/\/[^>]+)>$/i, "$1");
-  let parsed;
-  try {
-    parsed = new URL(inputUrl);
-  } catch (err) {
-    throw httpError(400, "A valid http(s) URL is required.");
-  }
-  if (!["http:", "https:"].includes(parsed.protocol)) {
-    throw httpError(400, "A valid http(s) URL is required.");
-  }
-  return parsed.toString();
 }
 
 function youtubeVideosUrl(value) {

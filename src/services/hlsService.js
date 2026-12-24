@@ -1,6 +1,7 @@
 const crypto = require("crypto");
 const fs = require("fs/promises");
 const path = require("path");
+const { atomicWriteJson } = require("../utils/atomicFile");
 const { SUBTITLE_EXTENSIONS, isAudioFile, normalizeAudioPreference } = require("../utils/mediaParsers");
 const { normalizeQualityPreference, qualityProfileForProbe } = require("./qualityProfiles");
 const logger = require("../utils/logger");
@@ -346,7 +347,7 @@ class HlsService {
     this.touchCache(cacheKey);
     const manifest = await this.readManifest(cacheKey);
     const publishedPlaylist = await readPublishedPlaylist(cacheKey, this.config.hls.cachePath);
-    if (!publishedPlaylist || !isCompletePlaylist(publishedPlaylist)) {
+    if (!manifest.transcodeFailed && (!publishedPlaylist || !isCompletePlaylist(publishedPlaylist))) {
       const cacheDir = path.join(this.config.hls.cachePath, cacheKey);
       const resumeState = await this.resumeState(cacheDir, manifest);
       if (!resumeState.complete) {
@@ -370,39 +371,23 @@ class HlsService {
       return { status: "aborted", reason: "client-aborted" };
     }
 
-    const manifestPath = path.join(this.config.hls.cachePath, cacheKey, "stream.json");
     const timeoutMs = this.config.hls.segmentWaitTimeoutSeconds * 1000;
     const startedAt = Date.now();
     const segmentIndex = segmentFilenameIndex(filename);
-    const manifest = segmentIndex === null ? null : await this.readManifestIfPresent(cacheKey);
-    if (segmentIndex !== null && !manifest) {
-      return {
-        status: "missing",
-        reason: "manifest-removed"
-      };
-    }
-    if (manifest && segmentIndex >= manifest.segmentCount) {
-      return {
-        status: "missing",
-        reason: "outside-manifest"
-      };
-    }
-
-    if (manifest && !await isPublishedSegment(cacheKey, filename, this.config.hls.cachePath)) {
-      await this.ensureActiveForSegment(cacheKey, manifest, segmentIndex);
-    } else {
-      this.touchTranscode(cacheKey);
-    }
-
-    if (signal && signal.aborted) {
-      return { status: "aborted", reason: "client-aborted" };
-    }
-
-    let lastActivationAt = Date.now();
+    const manifestPath = path.join(path.dirname(filePath), "stream.json");
+    let lastActivationAt = 0;
     while (Date.now() - startedAt < timeoutMs) {
       if (signal && signal.aborted) {
         return { status: "aborted", reason: "client-aborted" };
       }
+      const manifest = segmentIndex === null ? null : await this.readManifestIfPresent(cacheKey);
+      if (segmentIndex !== null && !manifest) {
+        return { status: "missing", reason: "manifest-removed" };
+      }
+      if (manifest && segmentIndex >= manifest.segmentCount) {
+        return { status: "missing", reason: "outside-manifest" };
+      }
+
       this.touchTranscode(cacheKey);
       if (await isPublishedSegment(cacheKey, filename, this.config.hls.cachePath)) {
         this.touchTranscode(cacheKey);
@@ -413,23 +398,22 @@ class HlsService {
         };
       }
 
+      const active = this.activeTranscodes.get(cacheKey);
+      if (manifest && (manifest.transcodeFailed || active?.failed)) {
+        return { status: "failed", reason: "transcode-failed" };
+      }
       if (manifest && Date.now() - lastActivationAt >= SEEK_REASSERT_INTERVAL_MS) {
         await this.ensureActiveForSegment(cacheKey, manifest, segmentIndex);
         lastActivationAt = Date.now();
-        if (signal && signal.aborted) {
-          return { status: "aborted", reason: "client-aborted" };
-        }
+        continue;
       }
-
-      if (!await fileExists(manifestPath)) {
-        return {
-          status: "missing",
-          reason: "manifest-removed"
-        };
+      if (segmentIndex === null && !await fileExists(manifestPath)) {
+        return { status: "missing", reason: "manifest-removed" };
       }
 
       const publishedPlaylist = await readPublishedPlaylist(cacheKey, this.config.hls.cachePath);
-      if (publishedPlaylist && isCompletePlaylist(publishedPlaylist)) {
+      if (publishedPlaylist && isCompletePlaylist(publishedPlaylist)
+        && !this.activeTranscodes.has(cacheKey)) {
         return {
           status: "missing",
           reason: "completed-playlist-missing-segment"
@@ -770,6 +754,7 @@ class HlsService {
     }
 
     const active = this.activeTranscodes.get(cacheKey);
+    if (active?.failed) return false;
     if (active) {
       const prioritySegment = Number.isInteger(active.prioritySegment) ? active.prioritySegment : null;
       const priorityPending = prioritySegment !== null
@@ -818,6 +803,7 @@ class HlsService {
     const playlistPath = path.join(cacheDir, "master.m3u8");
     const setup = (async () => {
       const active = this.activeTranscodes.get(cacheKey);
+      if (active?.failed || (!active && (await this.readManifestIfPresent(cacheKey))?.transcodeFailed)) return;
       const supersededPrioritySegments = active
         ? [...active.supersededPrioritySegments]
         : [];
@@ -1091,7 +1077,6 @@ class HlsService {
     await this.ensureStorageAvailable(cacheKey);
     if (resumeFromSegment > 0 || preserveCache) {
       await fs.mkdir(cacheDir, { recursive: true });
-      await fs.rm(playlistPath, { force: true });
     } else {
       await fs.rm(cacheDir, { recursive: true, force: true });
       await fs.mkdir(cacheDir, { recursive: true });
@@ -1153,13 +1138,20 @@ class HlsService {
       independentSegments: hlsBuild.independentSegments,
       splitByTime: hlsBuild.splitByTime,
       segmentTimeline: hlsBuild.segmentTimeline,
+      transcodedVideoStream: hlsBuild.transcodedVideoStream,
       sourceSignature: verifiedSourceSignature,
       inputPath,
       mediaType: mediaFile.mediaType,
       mediaId: mediaFile.id,
       options
     });
-    await fs.writeFile(path.join(cacheDir, "stream.json"), JSON.stringify(manifest, null, 2));
+    const manifestPath = path.join(cacheDir, "stream.json");
+    if (resumeFromSegment >= manifest.segmentCount && (await this.resumeState(cacheDir, manifest)).complete) {
+      await atomicWriteJson(manifestPath, manifest);
+      return;
+    }
+    await fs.rm(playlistPath, { force: true });
+    await atomicWriteJson(manifestPath, manifest);
     const args = hlsBuild.args;
     logger.full(`[ffmpeg] command ${quoteCommand(this.ffmpeg.ffmpegPath, args)}`);
     const child = this.ffmpeg.spawn(args);
@@ -1210,6 +1202,7 @@ class HlsService {
       stoppedForSeek: false,
       stopReason: null,
       completed: false,
+      failed: false,
       idleTimer: null
     };
     this.registerTranscode(cacheKey, active, false);
@@ -1232,7 +1225,8 @@ class HlsService {
       active.lastAccessAt = Date.now();
       this.armTranscodeIdleTimer(cacheKey, active);
       logger.info(`[hls] playback ready input="${inputPath}" playlist="${playlistPath}" firstSegment=${resumeFromSegment}`);
-      monitorTranscodeExit(exitPromise, active, cleanupActiveTranscode, cacheKey, inputPath, cacheDir);
+      monitorTranscodeExit(active, cleanupActiveTranscode, cacheKey, manifestPath, manifest)
+        .catch((err) => logger.error(`[hls] failed to record transcode exit cacheKey=${cacheKey} input="${inputPath}" message="${err.message}"`, err));
     } catch (err) {
       active.stopReason = "startup-failed";
       if (!active.completed) {
@@ -1263,12 +1257,12 @@ class HlsService {
           `[hls] hardware decode failed before playback input="${inputPath}" `
           + `error="${summarizeFfmpegOutput(err.message)}"; retrying with software decode`
         );
-        await fs.rm(cacheDir, { recursive: true, force: true });
+        if (preserveCache) await removeTemporarySegments(cacheDir);
         const fallbackResult = await this.startHls(mediaFile, options, cacheDir, playlistPath, cacheKey, {
           ...resume,
           resumeFromSegment,
           resumeFromSeconds,
-          preserveCache: false,
+          preserveCache,
           segmentTimeline: hlsBuild.segmentTimeline,
           sourceSignature: verifiedSourceSignature,
           disableHardwareDecode: true
@@ -1280,8 +1274,12 @@ class HlsService {
         );
         return fallbackResult;
       }
-      logger.error(`[hls] ffmpeg failed before playback input="${inputPath}" error="${summarizeFfmpegOutput(err.message)}"; removing cacheDir="${cacheDir}"`);
-      await fs.rm(cacheDir, { recursive: true, force: true });
+      logger.error(`[hls] ffmpeg failed to start input="${inputPath}" error="${summarizeFfmpegOutput(err.message)}"`);
+      if (preserveCache) {
+        await recordTranscodeFailure(manifestPath, manifest);
+      } else {
+        await fs.rm(cacheDir, { recursive: true, force: true });
+      }
       throw err;
     }
   }
@@ -1599,7 +1597,8 @@ class HlsService {
       hardwareDecodeEnabled,
       independentSegments: hlsFlags.includes("independent_segments"),
       splitByTime: hlsFlags.includes("split_by_time"),
-      segmentTimeline
+      segmentTimeline,
+      transcodedVideoStream: videoCodec === "copy" ? null : videoStream
     };
   }
 
@@ -2322,7 +2321,11 @@ function englishSubtitleTextScore(value) {
 }
 
 function buildManifest(probe, segmentSeconds, options = {}) {
-  const duration = mediaDurationSeconds(probe);
+  // FFmpeg cuts these segments on video keyframes, even if the audio track lasts longer.
+  const videoDuration = Number(options.transcodedVideoStream?.duration);
+  const duration = Number.isFinite(videoDuration) && videoDuration > 0
+    ? videoDuration
+    : mediaDurationSeconds(probe);
   if (!duration) {
     throw new Error("Unable to determine media duration for synthetic HLS playlist");
   }
@@ -2330,10 +2333,10 @@ function buildManifest(probe, segmentSeconds, options = {}) {
   const segments = normalizeSegmentTimeline(options.segmentTimeline, duration);
   const segmentCount = segments
     ? segments.length
-    : Math.max(1, Math.ceil(duration / segmentSeconds));
+    : estimateSegmentCount(duration, segmentSeconds, options.transcodedVideoStream);
   const targetDuration = segments
     ? Math.max(...segments.map((segment) => segment.durationSeconds))
-    : segmentSeconds;
+    : Math.max(segmentSeconds, roundSeconds(duration - (segmentCount - 1) * segmentSeconds));
   return {
     version: 2,
     type: "synthetic-vod",
@@ -2350,6 +2353,20 @@ function buildManifest(probe, segmentSeconds, options = {}) {
     mediaId: options.mediaId || null,
     options: options.options || null
   };
+}
+
+function estimateSegmentCount(duration, segmentSeconds, video) {
+  const frameCount = Number(video?.nb_frames);
+  const fps = parseFrameRate(video?.avg_frame_rate);
+  if (Number.isInteger(frameCount) && frameCount > 0 && fps > 0
+    && fps === parseFrameRate(video.r_frame_rate)
+    && Math.abs(frameCount / fps - duration) <= 0.000001) {
+    // FFmpeg needs a video frame at or after the boundary to start a new segment.
+    const lastFrameSeconds = roundSeconds((frameCount - 1) / fps);
+    return Math.floor(lastFrameSeconds / segmentSeconds) + 1;
+  }
+
+  return Math.ceil(duration / segmentSeconds);
 }
 
 function buildVodPlaylist(manifest) {
@@ -2384,7 +2401,7 @@ function segmentDuration(manifest, index) {
     return segmentSeconds;
   }
 
-  return Math.min(segmentSeconds, remaining);
+  return index === manifest.segmentCount - 1 ? remaining : Math.min(segmentSeconds, remaining);
 }
 
 function segmentStartSeconds(manifest, index) {
@@ -2633,29 +2650,29 @@ async function prepareWebVtt(filePath) {
   await fs.writeFile(filePath, updated);
 }
 
-function monitorTranscodeExit(exitPromise, active, cleanup, cacheKey, inputPath, cacheDir) {
-  exitPromise
-    .then(() => {
-      cleanup();
-      if (active.stopReason) {
-        logger.info(`[hls] transcode stopped reason=${active.stopReason} cacheKey=${cacheKey} input="${inputPath}"`);
-        return;
-      }
-      logger.info(`[hls] transcode process reached input end cacheKey=${cacheKey} input="${inputPath}"`);
-    })
-    .catch(async (err) => {
-      cleanup();
-      if (active.stopReason) {
-        logger.info(`[hls] transcode stopped reason=${active.stopReason} cacheKey=${cacheKey} input="${inputPath}"`);
-        return;
-      }
+async function monitorTranscodeExit(active, cleanup, cacheKey, manifestPath, manifest) {
+  const { inputPath } = active;
+  try {
+    await active.exitPromise;
+  } catch (err) {
+    if (!active.stopReason) {
+      active.failed = true;
+      logger.error(`[hls] ffmpeg failed after playback started cacheKey=${cacheKey} input="${inputPath}" error="${summarizeFfmpegOutput(err.message)}"; keeping published segments`);
+      await recordTranscodeFailure(manifestPath, manifest).finally(cleanup);
+      return;
+    }
+  }
 
-      logger.error(`[hls] ffmpeg failed after playback started input="${inputPath}" error="${summarizeFfmpegOutput(err.message)}"; removing cacheDir="${cacheDir}"`);
-      await fs.rm(cacheDir, { recursive: true, force: true });
-    })
-    .catch((err) => {
-      logger.error(`[hls] ffmpeg exit cleanup failed cacheKey=${cacheKey} input="${inputPath}" message="${err.message}"`, err);
-    });
+  cleanup();
+  if (active.stopReason) {
+    logger.info(`[hls] transcode stopped reason=${active.stopReason} cacheKey=${cacheKey} input="${inputPath}"`);
+  } else {
+    logger.info(`[hls] transcode process reached input end cacheKey=${cacheKey} input="${inputPath}"`);
+  }
+}
+
+function recordTranscodeFailure(manifestPath, manifest) {
+  return atomicWriteJson(manifestPath, { ...manifest, transcodeFailed: true });
 }
 
 async function waitForInitialHlsSegment(filePath, exitPromise, timeoutMs) {

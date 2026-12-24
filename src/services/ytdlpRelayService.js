@@ -4,7 +4,8 @@ const fs = require("fs/promises");
 const path = require("path");
 const logger = require("../utils/logger");
 const { cookieArgsForUrl } = require("../utils/ytdlpCookies");
-const { ytdlpRuntimeArgs } = require("../utils/ytdlpRuntime");
+const { ytdlpUrlArgs } = require("../utils/ytdlpRuntime");
+const { validInputUrl } = require("../utils/ytdlpUrls");
 
 const RELAY_IDLE_MS = 60 * 1000;
 const RELAY_START_TIMEOUT_MS = 30 * 1000;
@@ -299,13 +300,11 @@ async function waitForPlaylist(filePath, transcoder, timeoutMs, relay) {
 }
 
 async function resolveRelaySources(binaryPath, url, authenticationArgs) {
-  const stdout = await execOutput(binaryPath, [
+  const stdout = await execOutput(binaryPath, ytdlpUrlArgs([
     "--dump-single-json", "--skip-download", "--no-warnings", "--no-playlist",
-    ...ytdlpRuntimeArgs(),
     "-f", RELAY_FORMAT,
-    ...authenticationArgs,
-    url
-  ], 120000);
+    ...authenticationArgs
+  ], url), 120000);
   const data = JSON.parse(stdout);
   const selected = Array.isArray(data.requested_formats) && data.requested_formats.length > 0
     ? data.requested_formats
@@ -415,12 +414,6 @@ function publicRelay(relay) {
     error: relay.error,
     startedAt: relay.startedAt
   };
-}
-
-function validInputUrl(value) {
-  const inputUrl = String(value || "").trim();
-  if (!/^https?:\/\//i.test(inputUrl)) throw httpError(400, "A valid http(s) URL is required.");
-  return inputUrl;
 }
 
 function httpError(status, message) {

@@ -50,6 +50,7 @@ module.exports = {
   },
   libraries: seedLibraries,
   libraryStorePath: appPath(fileConfig.libraryStorePath, "cache/libraries.json"),
+  librarySharingStorePath: appPath(fileConfig.librarySharingStorePath, "cache/library-sharing.json"),
   accountStorePath: appPath(fileConfig.accountStorePath, "cache/accounts.json"),
   settingsStorePath: appPath(fileConfig.settingsStorePath, "cache/settings.json"),
   indexPath: appPath(fileConfig.indexPath, "cache/media-index.json"),

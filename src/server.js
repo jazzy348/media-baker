@@ -58,6 +58,7 @@ async function stop(reason) {
   services?.ytdlpRelay?.stop();
   services?.updates?.stop();
   services?.backups?.stop();
+  services?.librarySharing?.stop();
   services?.optimizer?.requestStop();
   services?.hls?.shutdown();
   services?.skipDetection?.close();

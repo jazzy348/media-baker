@@ -3,6 +3,7 @@ const fs = require("fs/promises");
 const path = require("path");
 const mysql = require("mysql2/promise");
 const { normalizeDeinterlaceMode, normalizeDeinterlaceModeMap } = require("../utils/deinterlace");
+const { isYoutubeUrl } = require("../utils/ytdlpUrls");
 
 const SETTINGS_KEY = "runtime";
 const VALID_LOG_LEVELS = new Set(["errors", "error", "info", "full"]);
@@ -703,7 +704,7 @@ function ytdlpSubscriptionListValue(value) {
     const id = stringValue(subscription.id, "");
     const url = stringValue(subscription.url, "");
     const channelId = stringValue(subscription.channelId, "");
-    if (!id || !url || !channelId || seen.has(channelId)) {
+    if (!id || !isYoutubeUrl(url) || !channelId || seen.has(channelId)) {
       return null;
     }
     seen.add(channelId);

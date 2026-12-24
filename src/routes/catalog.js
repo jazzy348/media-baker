@@ -7,6 +7,7 @@ const { httpError, isClientAbort } = require("../utils/httpErrors");
 const { createId } = require("../utils/mediaParsers");
 const { normalizeSearchText, searchTokens } = require("../utils/searchText");
 const { establishWebStreamAuthCookie } = require("../middleware/auth");
+const { readShared, sharingMiddleware, SHARED_KEY } = require("../services/sharedLibraryReader");
 const logger = require("../utils/logger");
 const LIBRARY_VIEW_BLOCKED_FIELDS = new Set([
   "filePath",
@@ -17,7 +18,7 @@ const LIBRARY_VIEW_BLOCKED_FIELDS = new Set([
   "playlistPath"
 ]);
 
-module.exports = function createCatalogRoutes({ config, mediaIndex, ffmpeg, hls, images, metadata, progress, subtitles, playbackTokens, skipDetection, openMovie }) {
+module.exports = function createCatalogRoutes({ config, mediaIndex, ffmpeg, hls, images, metadata, progress, subtitles, playbackTokens, skipDetection, openMovie, librarySharing }) {
   const router = express.Router();
 
   router.use((req, res, next) => {
@@ -30,6 +31,8 @@ module.exports = function createCatalogRoutes({ config, mediaIndex, ffmpeg, hls,
     next();
   });
 
+  if (librarySharing) router.use(sharingMiddleware(librarySharing, progress, "catalog"));
+
   router.get("/home", async (req, res, next) => {
     try {
       const categories = categoriesForRequest(config, req);
@@ -41,11 +44,7 @@ module.exports = function createCatalogRoutes({ config, mediaIndex, ffmpeg, hls,
       const selectedCategories = requestedLibrary
         ? categories.filter((category) => category.key === requestedLibrary)
         : categories;
-      if (requestedLibrary && selectedCategories.length === 0) {
-        next(httpError(404, "Library not found"));
-        return;
-      }
-      const rows = await Promise.all(selectedCategories.map((category) => homeRowForCategory({
+      const localRows = Promise.all(selectedCategories.map((category) => homeRowForCategory({
         category,
         mediaIndex,
         metadata,
@@ -56,26 +55,38 @@ module.exports = function createCatalogRoutes({ config, mediaIndex, ffmpeg, hls,
         limit,
         seed
       })));
+      const remoteRows = librarySharing && (!requestedLibrary || SHARED_KEY.test(requestedLibrary))
+        ? collectShared(librarySharing, req, progress, "/home", { mode, seed, offset: String(offset), limit: String(limit) }, "rows", requestedLibrary)
+        : [];
+      const [rows, sharedRows] = await Promise.all([localRows, remoteRows]);
+      if (requestedLibrary && rows.length === 0 && sharedRows.length === 0) {
+        next(httpError(404, "Library not found"));
+        return;
+      }
 
       res.json({
         generatedAt: mediaIndex.index.generatedAt,
         mode,
         seed,
-        rows
+        rows: [...rows, ...sharedRows]
       });
     } catch (err) {
       next(err);
     }
   });
 
-  router.get("/libraries", (req, res) => {
-    res.json({
-      libraries: categoriesForRequest(config, req).map((category) => ({
-        key: category.key,
-        title: category.title,
-        type: category.type
-      }))
-    });
+  router.get("/libraries", async (req, res, next) => {
+    try {
+      const shared = librarySharing ? await librarySharing.availableLibraries(req) : [];
+      res.json({
+        libraries: [
+          ...categoriesForRequest(config, req).map(({ key, title, type }) => ({ key, title, type })),
+          ...shared.map(({ library: { key, title, type } }) => ({ key, title, type, shared: true }))
+        ]
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
   router.get("/search", async (req, res, next) => {
@@ -106,7 +117,10 @@ module.exports = function createCatalogRoutes({ config, mediaIndex, ffmpeg, hls,
       const enrichedItems = (await withCachedMetadata(allItems, metadata, authContext(req))).filter(Boolean);
       const enrichmentFinishedAt = Date.now();
       if (searchRequestClosed(req, res)) return;
-      const rankedItems = fuzzySearch(enrichedItems, query).slice(0, 60);
+      const sharedItems = librarySharing
+        ? await collectShared(librarySharing, req, progress, "/search", { q: query }, "results")
+        : [];
+      const rankedItems = fuzzySearch([...enrichedItems, ...sharedItems], query).slice(0, 60);
       const rankingFinishedAt = Date.now();
       const results = await withPlaybackProgress(rankedItems, progress, mediaIndex, req);
       if (searchRequestClosed(req, res)) return;
@@ -161,8 +175,8 @@ module.exports = function createCatalogRoutes({ config, mediaIndex, ffmpeg, hls,
         const collection = await mediaIndex.loadCollection(category.collection, "movies");
         const browser = mediaFolderItems(category, collection.items, requestedFolder, authContext(req));
         allItems = [
-          ...sortLibraryItems(browser.folders, sort),
-          ...sortLibraryItems(browser.items, sort)
+          ...sortLibraryItems(browser.folders, sort, compareReleaseDates),
+          ...sortLibraryItems(browser.items, sort, compareReleaseDates)
         ];
       } else {
         allItems = await libraryItemsForCategory(mediaIndex, category);
@@ -196,39 +210,36 @@ module.exports = function createCatalogRoutes({ config, mediaIndex, ffmpeg, hls,
     }
   });
 
-  router.get("/libraries/:mediaType/random-item", async (req, res, next) => {
-    try {
-      requirePlaybackAccess(req);
-      const category = categoryForMediaType(config, req, req.params.mediaType);
-      if (!category || !category.folderBrowser) {
-        next(httpError(404, "Playable collection not found"));
-        return;
+  router.get("/libraries/:mediaType/random-item", folderPlaybackItem(randomFolderItem));
+  router.get("/libraries/:mediaType/recent-item", folderPlaybackItem(recentFolderItem));
+
+  function folderPlaybackItem(selectItem) {
+    return async (req, res, next) => {
+      try {
+        requirePlaybackAccess(req);
+        const category = categoryForMediaType(config, req, req.params.mediaType);
+        if (!category || !category.folderBrowser) {
+          throw httpError(404, "Playable collection not found");
+        }
+
+        const folder = normalizeCatalogFolder(req.query.folder);
+        if (!folder) {
+          throw httpError(400, "A collection folder is required");
+        }
+
+        const collection = await mediaIndex.loadCollection(category.collection, "movies");
+        const browser = mediaFolderItems(category, collection.items, folder, authContext(req));
+        const selected = selectItem(browser.items, req.query);
+        const enriched = selected
+          ? await withCatalogState([selected], metadata, progress, mediaIndex, req)
+          : [];
+
+        res.json({ item: enriched[0] || null });
+      } catch (err) {
+        next(err);
       }
-
-      const folder = normalizeCatalogFolder(req.query.folder);
-      if (!folder) {
-        next(httpError(400, "A collection folder is required"));
-        return;
-      }
-
-      const collection = await mediaIndex.loadCollection(category.collection, "movies");
-      const browser = mediaFolderItems(category, collection.items, folder, authContext(req));
-      const excludeId = String(req.query.exclude || "").trim();
-      const candidates = browser.items.length > 1
-        ? browser.items.filter((item) => item.id !== excludeId)
-        : browser.items;
-      const selected = candidates.length > 0
-        ? candidates[crypto.randomInt(candidates.length)]
-        : null;
-      const enriched = selected
-        ? await withCatalogState([selected], metadata, progress, mediaIndex, req)
-        : [];
-
-      res.json({ item: enriched[0] || null });
-    } catch (err) {
-      next(err);
-    }
-  });
+    };
+  }
 
   router.get("/libraries/:mediaType/image-folder-collage", async (req, res, next) => {
     try {
@@ -345,6 +356,9 @@ module.exports = function createCatalogRoutes({ config, mediaIndex, ffmpeg, hls,
       assertMediaAccess(req, req.params.mediaType);
       const mediaFile = await resolveMediaFile(mediaIndex, req.params.mediaType, req.params.id);
       const library = mediaIndex.libraryForKey(req.params.mediaType);
+      const webPlaybackToken = req.serverShare
+        ? playbackTokens.createShareStreamToken(req.serverShare.id, req.params.mediaType, mediaFile.id)
+        : playbackTokens.createWebStreamToken(req.params.mediaType, mediaFile.id, progressUserId(req));
       establishWebStreamAuthCookie(req, res);
       if (library && library.type === "images") {
         res.json({
@@ -353,7 +367,7 @@ module.exports = function createCatalogRoutes({ config, mediaIndex, ffmpeg, hls,
           filePath: mediaFile.filePath,
           image: true,
           originalUrl: authenticatedImageUrl(req.params.mediaType, mediaFile.id, authContext(req)),
-          webPlaybackToken: playbackTokens.createWebStreamToken(req.params.mediaType, mediaFile.id, progressUserId(req)),
+          webPlaybackToken,
           quality: [{ id: "original", label: "Original image" }],
           audio: [{ id: "none", label: "No audio" }],
           subtitles: [{ id: "none", label: "No subtitles" }]
@@ -371,7 +385,7 @@ module.exports = function createCatalogRoutes({ config, mediaIndex, ffmpeg, hls,
         skipMarkers: library && library.type === "tv" && skipDetection
           ? await skipDetection.getMarkers(req.params.mediaType, mediaFile)
           : [],
-        webPlaybackToken: playbackTokens.createWebStreamToken(req.params.mediaType, mediaFile.id, progressUserId(req)),
+        webPlaybackToken,
         ...options
       });
     } catch (err) {
@@ -549,7 +563,7 @@ module.exports = function createCatalogRoutes({ config, mediaIndex, ffmpeg, hls,
         return;
       }
       const mediaFile = await resolveMediaFile(mediaIndex, req.params.mediaType, req.params.id);
-      const result = await metadata.getForMedia(req.params.mediaType, mediaFile);
+      const result = await metadata.getDetailsForMedia(req.params.mediaType, mediaFile);
       res.json({
         ...result,
         posterUrl: result.posterFilename ? metadata.posterUrl(result.posterFilename, req.authToken, req.authParamName) : null
@@ -729,6 +743,21 @@ module.exports = function createCatalogRoutes({ config, mediaIndex, ffmpeg, hls,
 
   return router;
 };
+
+async function collectShared(sharing, req, progress, endpoint, query, field, requestedLibrary = "") {
+  const libraries = await sharing.availableLibraries(req);
+  const selected = requestedLibrary ? libraries.filter(({ library }) => library.key === requestedLibrary) : libraries;
+  const pages = await Promise.all(selected.map(async (entry) => {
+    try {
+      const data = await readShared(sharing, req, entry, "catalog", endpoint, progress, query);
+      return data[field];
+    } catch (err) {
+      if (![401, 404, 502, 503].includes(err.status)) throw err;
+      return [];
+    }
+  }));
+  return pages.flat();
+}
 
 async function itemsForCategory(mediaIndex, category, indexedCollection = null) {
   if (category.kind === "movie") {
@@ -1169,9 +1198,11 @@ function homeMode(value) {
   return String(value || "").toLowerCase() === "random" ? "random" : "recent";
 }
 
-function sortLibraryItems(items, mode = "alpha") {
+function sortLibraryItems(items, mode = "alpha", compareDates = compareAddedDates) {
   if (mode === "recent") {
-    return [...items].sort((a, b) => (b.addedAtMs || 0) - (a.addedAtMs || 0) || a.title.localeCompare(b.title));
+    return [...items].sort((a, b) => compareDates(a, b)
+      || a.title.localeCompare(b.title)
+      || a.id.localeCompare(b.id));
   }
 
   return [...items].sort((a, b) => {
@@ -1185,6 +1216,14 @@ function sortLibraryItems(items, mode = "alpha") {
     return a.title.localeCompare(b.title)
       || String(a.subtitle || "").localeCompare(String(b.subtitle || ""));
   });
+}
+
+function compareAddedDates(a, b) {
+  return (b.addedAtMs || 0) - (a.addedAtMs || 0);
+}
+
+function compareReleaseDates(a, b) {
+  return (b.releaseDate || "").localeCompare(a.releaseDate || "") || compareAddedDates(a, b);
 }
 
 async function unmatchedMetadataItems(items, metadata) {
@@ -1711,6 +1750,23 @@ function rootMediaFolderItems(category, items, auth) {
   return [...browser.folders, ...browser.items];
 }
 
+function randomFolderItem(items, query) {
+  const excludeId = String(query.exclude || "").trim();
+  const candidates = items.length > 1 ? items.filter((item) => item.id !== excludeId) : items;
+  return candidates.length > 0 ? candidates[crypto.randomInt(candidates.length)] : null;
+}
+
+function recentFolderItem(items, query) {
+  const ordered = sortLibraryItems(items, "recent", compareReleaseDates);
+  const afterId = String(query.after || "").trim();
+  if (!afterId) {
+    return ordered[0] || null;
+  }
+
+  const currentIndex = ordered.findIndex((item) => item.id === afterId);
+  return currentIndex >= 0 ? ordered[currentIndex + 1] || null : null;
+}
+
 function mediaFolderItems(category, items, currentFolder, auth) {
   const folders = new Map();
   const directItems = [];
@@ -1719,6 +1775,7 @@ function mediaFolderItems(category, items, currentFolder, auth) {
     if (itemFolder === currentFolder) {
       directItems.push({
         ...movieCatalogItem(category, item),
+        releaseDate: releaseDateFromFilename(item.filename),
         ...(currentFolder ? {
           shuffleCollection: {
             type: "folder",
@@ -1748,10 +1805,15 @@ function mediaFolderItems(category, items, currentFolder, auth) {
       folderPath,
       itemCount: 0,
       addedAtMs: 0,
+      releaseDate: null,
       itemIds: []
     };
     folder.itemCount += 1;
     folder.addedAtMs = Math.max(folder.addedAtMs, item.addedAtMs || item.mtimeMs || 0);
+    const releaseDate = releaseDateFromFilename(item.filename);
+    if (releaseDate && releaseDate > (folder.releaseDate || "")) {
+      folder.releaseDate = releaseDate;
+    }
     folder.itemIds.push(item.id);
     folders.set(folderPath, folder);
   }
@@ -1770,6 +1832,14 @@ function mediaFolderItems(category, items, currentFolder, auth) {
     }),
     items: directItems
   };
+}
+
+function releaseDateFromFilename(filename) {
+  const match = /^(\d{4}-\d{2}-\d{2}) - /.exec(filename);
+  if (!match) return null;
+
+  const date = new Date(match[1]);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === match[1] ? match[1] : null;
 }
 
 function catalogFolderForMedia(category, item) {
