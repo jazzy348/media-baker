@@ -56,8 +56,12 @@ class PlaybackTokenService {
     return this.sign({ scope: "share-stream", shareId, mediaType, mediaId });
   }
 
-  createShareHlsToken(shareId, cacheKey, mediaType, mediaId) {
-    return this.sign({ scope: "share-hls", shareId, cacheKey, mediaType, mediaId });
+  createShareSessionToken(shareId, mediaType, mediaId, streamId, expiresAt) {
+    return this.sign({ scope: "share-stream", shareId, mediaType, mediaId, streamId, exp: expiresAt });
+  }
+
+  createShareHlsToken(shareId, cacheKey, mediaType, mediaId, streamId, expiresAt) {
+    return this.sign({ scope: "share-hls", shareId, cacheKey, mediaType, mediaId, streamId, exp: expiresAt });
   }
 
   createWatchStreamToken(roomId, participantId, mediaType, mediaId) {

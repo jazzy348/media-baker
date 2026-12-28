@@ -134,6 +134,7 @@ module.exports = {
     playlistUrl: fileConfig.iptv && fileConfig.iptv.playlistUrl || "",
     hdHomeRunUrl: fileConfig.iptv && fileConfig.iptv.hdHomeRunUrl || "",
     guideUrl: fileConfig.iptv && fileConfig.iptv.guideUrl || "",
+    recordingLibraryKey: fileConfig.iptv && fileConfig.iptv.recordingLibraryKey || "",
     channelMappings: stringMapValue(fileConfig.iptv && fileConfig.iptv.channelMappings),
     deinterlaceMode: normalizeDeinterlaceMode(fileConfig.iptv && fileConfig.iptv.deinterlaceMode, "auto"),
     channelDeinterlaceModes: normalizeDeinterlaceModeMap(fileConfig.iptv && fileConfig.iptv.channelDeinterlaceModes),

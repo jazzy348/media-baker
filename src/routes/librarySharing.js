@@ -6,19 +6,25 @@ const { ID } = require("../services/librarySharingService");
 const { CATALOG_READ, CATALOG_ART, LIBRARY_READ } = require("../utils/librarySharingPaths");
 const PRIVATE_FIELDS = new Set(["filePath", "path", "originalUrl", "playlistPath", "subtitleSearch", "progress"]);
 
-function createShareAdminRoutes({ librarySharing }) {
+function createShareAdminRoutes({ librarySharing, sharedPlayback }) {
   const router = express.Router();
   router.use((req, res, next) => {
     res.set("Cache-Control", "no-store");
     if (req.authMode !== "admin" || !req.user?.permissions.isAdmin) return next(httpError(403, "Admin access required"));
     next();
   });
-  router.get("/", json(() => librarySharing.list()));
+  router.get("/", json(async () => {
+    const data = await librarySharing.list();
+    return {
+      ...data,
+      outgoing: data.outgoing.map((share) => ({ ...share, activeStreams: sharedPlayback.count(share.id) }))
+    };
+  }));
   router.post("/outgoing", json((req) => librarySharing.createOutgoing(req.body || {}), 201));
   router.post("/incoming", json((req) => librarySharing.addIncoming(req.body || {}), 201));
   for (const direction of ["outgoing", "incoming"]) {
     router.put(`/${direction}/:id`, json(async (req) => {
-      await librarySharing.rename(direction, req.params.id, req.body || {});
+      await librarySharing.updateShare(direction, req.params.id, req.body || {});
       return { ok: true };
     }));
   }

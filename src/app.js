@@ -25,6 +25,7 @@ const { SubtitleService } = require("./services/subtitleService");
 const { IndexScanScheduler } = require("./services/indexScanScheduler");
 const { LibraryService } = require("./services/libraryService");
 const { LibrarySharingService, PEER_PATH, STREAM_PATH } = require("./services/librarySharingService");
+const { SharedPlaybackService } = require("./services/sharedPlaybackService");
 const { AccountService } = require("./services/accountService");
 const { AppSettingsService } = require("./services/appSettingsService");
 const { HardwareService } = require("./services/hardwareService");
@@ -33,6 +34,7 @@ const { PlaybackTokenService } = require("./services/playbackTokens");
 const { YtDlpService, syncYtDlpLibrary } = require("./services/ytdlpService");
 const { YtDlpRelayService } = require("./services/ytdlpRelayService");
 const { IptvService } = require("./services/iptvService");
+const { IptvRecordingService } = require("./services/iptvRecordingService");
 const { UpdateService } = require("./services/updateService");
 const { BackupService } = require("./services/backupService");
 const { OptimiserService } = require("./services/optimiserService");
@@ -97,6 +99,7 @@ async function createApp() {
   config.libraries = await libraryService.list();
   const librarySharing = new LibrarySharingService(config);
   await librarySharing.init();
+  const sharedPlayback = new SharedPlaybackService(librarySharing);
   logger.info(`[config] libraries=${config.libraries.map((library) => `${library.key}:${library.type}:${library.path}`).join("; ")}`);
   const accountService = new AccountService(config);
   await accountService.init();
@@ -218,6 +221,11 @@ async function createApp() {
   const ytdlp = new YtDlpService(config, ffmpeg, appSettings);
   const ytdlpRelay = new YtDlpRelayService(config, ffmpeg);
   const iptv = new IptvService(config, ffmpeg, cachedImages);
+  const iptvRecordings = new IptvRecordingService(config, iptv, ffmpeg, async (libraryKey) => {
+    await mediaIndex.reindexInFlight;
+    await mediaIndex.reindexLibrary(libraryKey);
+  });
+  await iptvRecordings.init();
   const updates = new UpdateService(config);
   const backups = new BackupService(config, appSettings);
   const optimizer = new OptimiserService(config, ffmpeg, mediaIndex, appSettings);
@@ -267,6 +275,7 @@ async function createApp() {
     indexScanScheduler,
     libraryService,
     librarySharing,
+    sharedPlayback,
     accountService,
     appSettings,
     hardware,
@@ -278,6 +287,7 @@ async function createApp() {
     ytdlp,
     ytdlpRelay,
     iptv,
+    iptvRecordings,
     updates,
     backups,
     optimizer,
@@ -301,6 +311,7 @@ async function createApp() {
   ytdlp.start();
   ytdlpRelay.start();
   imageMigration.catch(() => {}).finally(() => iptv.start());
+  iptvRecordings.start();
   updates.start();
   backups.start();
   optimizer.start();
@@ -316,8 +327,8 @@ async function createApp() {
       "Referrer-Policy": "no-referrer"
     });
     if (req.method === "OPTIONS") {
-      res.set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
-      res.set("Access-Control-Allow-Headers", "Range");
+      res.set("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS");
+      res.set("Access-Control-Allow-Headers", "Range, Content-Type");
       return res.sendStatus(204);
     }
     next();

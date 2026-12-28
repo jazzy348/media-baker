@@ -60,12 +60,13 @@ class LibrarySharingService {
   async createOutgoing(input) {
     const name = shareName(input.name);
     const origin = serverOrigin(input.origin);
+    const streamLimit = normalizeStreamLimit(input.streamLimit);
     const keys = Array.isArray(input.libraryKeys) ? [...new Set(input.libraryKeys)] : [];
     if (keys.length === 0 || keys.some((key) => !this.config.libraries.some((library) => library.key === key))) {
       throw httpError(400, "Select at least one local library");
     }
     return this.mutate((data) => {
-      const share = { id: crypto.randomBytes(12).toString("hex"), name, origin, libraryKeys: keys, invite: randomSecret() };
+      const share = { id: crypto.randomBytes(12).toString("hex"), name, origin, libraryKeys: keys, invite: randomSecret(), streamLimit };
       data.outgoing.push(share);
       return this.publicOutgoing(share);
     });
@@ -77,6 +78,7 @@ class LibrarySharingService {
       name: share.name,
       libraries: this.outgoingLibraries(share),
       connected: Boolean(share.receiverHash),
+      streamLimit: share.streamLimit ?? null,
       url: share.receiverHash ? null : `${share.origin}${PEER_PATH}/${share.id}#${share.invite}`
     };
   }
@@ -101,9 +103,13 @@ class LibrarySharingService {
   }
 
   allowsPlayback(payload) {
+    return Boolean(this.outgoingShareForPlayback(payload));
+  }
+
+  outgoingShareForPlayback(payload) {
     const share = this.data.outgoing.find((entry) => entry.id === payload.shareId && entry.receiverHash);
-    return Boolean(share && share.libraryKeys.includes(payload.mediaType)
-      && this.config.libraries.some((library) => library.key === payload.mediaType));
+    return share && share.libraryKeys.includes(payload.mediaType)
+      && this.config.libraries.some((library) => library.key === payload.mediaType) ? share : null;
   }
 
   async manifest(share) {
@@ -194,11 +200,14 @@ class LibrarySharingService {
       .filter(({ library }) => canAccess(req, library.key));
   }
 
-  async rename(direction, id, input) {
-    const name = shareName(input.name);
+  async updateShare(direction, id, input) {
+    const name = input.name === undefined ? undefined : shareName(input.name);
+    const streamLimit = direction === "outgoing" && input.streamLimit !== undefined
+      ? normalizeStreamLimit(input.streamLimit) : undefined;
     await this.mutate((data) => {
       const share = findShare(data, direction, id);
-      share.name = name;
+      if (name !== undefined) share.name = name;
+      if (streamLimit !== undefined) share.streamLimit = streamLimit;
     });
   }
 
@@ -386,6 +395,14 @@ function shareName(value) {
   const name = typeof value === "string" ? value.trim() : "";
   if (!name || name.length > 100) throw httpError(400, "Enter a share name of up to 100 characters");
   return name;
+}
+
+function normalizeStreamLimit(value) {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "number" && typeof value !== "string") throw httpError(400, "Enter a positive whole-number stream limit");
+  const number = Number(value);
+  if (!Number.isSafeInteger(number) || number < 1) throw httpError(400, "Enter a positive whole-number stream limit");
+  return number;
 }
 
 function randomSecret() {

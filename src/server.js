@@ -64,6 +64,12 @@ async function stop(reason) {
   services?.skipDetection?.close();
 
   try {
+    await services?.iptvRecordings?.stop();
+  } catch (error) {
+    logger.error(`[iptv-recording] shutdown failed message="${error.message}"`, error);
+  }
+
+  try {
     await services?.keyframes?.close();
   } catch (error) {
     logger.error(`[keyframes] shutdown flush failed message="${error.message}"`, error);

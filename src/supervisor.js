@@ -3,6 +3,7 @@ const fsPromises = require("fs/promises");
 const path = require("path");
 const { fork } = require("child_process");
 const { installRelease } = require("./services/updateInstaller");
+const { compareVersions } = require("./utils/versions");
 
 const sourceAppPath = path.resolve(__dirname, "..");
 const installedAppPath = dockerMode() ? "/cache/app/current" : sourceAppPath;
@@ -153,18 +154,6 @@ function appVersion(appPath) {
 function failSupervisor(err) {
   console.error(`[supervisor] ${err.message}`);
   process.exit(1);
-}
-
-function compareVersions(left, right) {
-  const parse = (value) => String(value || "0.0.0").replace(/^v/, "").split("-", 1)[0].split(".").map((part) => Number(part) || 0);
-  const leftParts = parse(left);
-  const rightParts = parse(right);
-  for (let index = 0; index < 3; index += 1) {
-    if ((leftParts[index] || 0) !== (rightParts[index] || 0)) {
-      return (leftParts[index] || 0) > (rightParts[index] || 0) ? 1 : -1;
-    }
-  }
-  return 0;
 }
 
 function validateUpdatePayload(payload) {

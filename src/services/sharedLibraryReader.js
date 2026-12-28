@@ -7,7 +7,7 @@ const { httpError, isClientAbort } = require("../utils/httpErrors");
 const SHARED_KEY = /^shared~[a-f0-9]{25}$/;
 const ART_FIELDS = new Set(["posterUrl", "thumbnailUrl", "seasonPosterUrl", "artworkUrl", "collageUrl"]);
 const SAFE_IMAGE = /^image\/(?:webp|jpeg|png|gif|avif|bmp|x-icon|tiff)$/i;
-const QUERY_FIELDS = ["mode", "offset", "limit", "seed", "sort", "folder", "images", "items", "exclude", "after", "q"];
+const QUERY_FIELDS = ["mode", "offset", "limit", "seed", "sort", "folder", "images", "items", "exclude", "after", "q", "identity"];
 
 function sharingMiddleware(sharing, progress, surface) {
   return async (req, res, next) => {

@@ -140,6 +140,7 @@
               <p id="liveTvStatus" class="status"></p>
             </div>
             <div class="live-tv-actions">
+              <button id="liveTvRecordings" class="secondary-button compact-button" type="button">Recordings</button>
               <button id="liveTvEarlier" class="secondary-button compact-button guide-arrow-button" type="button" title="Previous hour" aria-label="Previous hour">&#8592;</button>
               <button id="liveTvNow" class="primary-button compact-button" type="button">Now</button>
               <button id="liveTvLater" class="secondary-button compact-button guide-arrow-button" type="button" title="Next hour" aria-label="Next hour">&#8594;</button>
@@ -248,6 +249,10 @@
         <p id="detailsCategory" class="eyebrow"></p>
         <h1 id="detailsTitle"></h1>
         <p id="detailsSubtitle"></p>
+        <label id="detailsSourceLabel" class="hidden">
+          Server
+          <select id="detailsSourceSelect"></select>
+        </label>
         <div id="detailsProgress" class="detail-progress hidden">
           <div class="progress-track" aria-hidden="true"><span id="detailsProgressFill" class="progress-fill"></span></div>
           <span id="detailsProgressText" class="field-note"></span>
@@ -669,6 +674,32 @@
       </div>
     </div>
 
+    <div id="iptvProgrammeOverlay" class="choice-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="iptvProgrammeTitle" aria-hidden="true">
+      <div class="choice-modal iptv-programme-modal">
+        <h2 id="iptvProgrammeTitle"></h2>
+        <p id="iptvProgrammeTime" class="status"></p>
+        <p id="iptvProgrammeDescription"></p>
+        <p id="iptvProgrammeStatus" class="status" aria-live="polite"></p>
+        <div class="action-row">
+          <button id="iptvWatchProgramme" class="primary-button" type="button">Watch channel</button>
+          <button id="iptvRecordProgramme" class="secondary-button" type="button">Record</button>
+          <button id="iptvCancelProgramme" class="secondary-button hidden" type="button">Cancel recording</button>
+          <button id="closeIptvProgramme" class="secondary-button" type="button">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="iptvRecordingsOverlay" class="choice-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="iptvRecordingsTitle" aria-hidden="true">
+      <div class="choice-modal iptv-recordings-modal">
+        <div class="action-row iptv-recordings-heading">
+          <h2 id="iptvRecordingsTitle">Recordings</h2>
+          <button id="closeIptvRecordings" class="secondary-button compact-button" type="button">Close</button>
+        </div>
+        <p id="iptvRecordingsStatus" class="status" aria-live="polite"></p>
+        <div id="iptvRecordingsList" class="iptv-recordings-list"></div>
+      </div>
+    </div>
+
     <div id="iptvMatchOverlay" class="choice-overlay hidden" aria-hidden="true">
       <div class="choice-modal channel-match-modal">
         <div class="channel-match-header">
@@ -923,6 +954,7 @@
               <form id="createLibraryShare" class="library-view-form library-sharing-form">
                 <label>Share name<input name="name" type="text" maxlength="100" required autocomplete="off"></label>
                 <label>Server address<input name="origin" type="url" required></label>
+                <label>Concurrent streams for this share<input name="streamLimit" type="number" min="1" step="1" placeholder="Unlimited"></label>
                 <fieldset class="library-view-libraries-field">
                   <legend>Libraries to share</legend>
                   <div id="shareLibraryChoices" class="library-view-library-options"></div>
@@ -1227,6 +1259,7 @@
                   <label id="settingsIptvPlaylistField">M3U playlist URL or path<input id="settingsIptvPlaylistUrl" type="text" autocomplete="off" placeholder="https://provider.example/playlist.m3u"></label>
                   <label id="settingsIptvHdHomeRunField" class="hidden">HDHomeRun device address<input id="settingsIptvHdHomeRunUrl" type="text" autocomplete="off" placeholder="192.168.1.50 or http://hdhomerun.local"></label>
                   <label><span id="settingsIptvGuideLabel">EPG URL or path</span><input id="settingsIptvGuideUrl" type="text" autocomplete="off" placeholder="https://provider.example/guide.xml"></label>
+                  <label>Recordings library<select id="settingsIptvRecordingLibrary"><option value="">Recording disabled</option></select><small>Choose a writable TV or movie library from the Libraries page.</small></label>
                   <label>Source refresh hours<input id="settingsIptvRefreshHours" type="number" min="1" step="1"></label>
                   <label>Live buffer seconds<input id="settingsIptvBufferSeconds" type="number" min="10" step="10"></label>
                   <label>Live segment seconds<input id="settingsIptvSegmentSeconds" type="number" min="2" step="1"></label>

@@ -5,9 +5,10 @@ const logger = require("../utils/logger");
 const { httpError } = require("../utils/httpErrors");
 const { DEINTERLACE_MODES } = require("../utils/deinterlace");
 const { syncYtDlpLibrary } = require("../services/ytdlpService");
+const { recordingLibraries } = require("../services/iptvRecordingService");
 const { createProgressLibraryIndex } = require("../services/sharedLibraryReader");
 
-module.exports = function createAdminRoutes({ accountService, appSettings, backups, branding, config, copyQueues, ffmpeg, fallbackStream, hardware, progress, playbackSync, mediaIndex, metadata, indexScanScheduler, playbackTokens, ytdlp, ytdlpRelay, iptv, updates, optimizer, skipDetection, tasks, watchTogether, librarySharing }) {
+module.exports = function createAdminRoutes({ accountService, appSettings, backups, branding, config, copyQueues, ffmpeg, fallbackStream, hardware, progress, playbackSync, mediaIndex, metadata, indexScanScheduler, playbackTokens, ytdlp, ytdlpRelay, iptv, updates, optimizer, skipDetection, tasks, watchTogether, librarySharing, sharedPlayback }) {
   const router = express.Router();
 
   router.use((req, res, next) => {
@@ -226,6 +227,7 @@ module.exports = function createAdminRoutes({ accountService, appSettings, backu
     try {
       res.json({
         settings: await appSettings.getPublic(),
+        recordingLibraries: recordingLibraries(config).map(({ key, title }) => ({ key, title })),
         branding: branding.status()
       });
     } catch (err) {
@@ -236,12 +238,16 @@ module.exports = function createAdminRoutes({ accountService, appSettings, backu
   router.put("/settings", requirePermission("canManageSettings"), async (req, res, next) => {
     try {
       const requestedSettings = req.body && req.body.settings || req.body || {};
+      const recordingLibraryKey = requestedSettings.iptv?.recordingLibraryKey;
+      if (recordingLibraryKey && !recordingLibraries(config).some((library) => library.key === recordingLibraryKey)) {
+        throw httpError(400, "Select an existing TV or movie library for recordings.");
+      }
       if (requestedSettings.branding && requestedSettings.branding.icon !== undefined) {
         await branding.ensureSelection(requestedSettings.branding.icon);
       }
       const previousOpenMovieEnabled = appSettings.isOpenMovieEnabled();
       const previousYtDlp = JSON.stringify(config.ytdlp || {});
-      const previousIptv = JSON.stringify(config.iptv || {});
+      const previousIptv = JSON.stringify({ ...config.iptv, recordingLibraryKey: undefined });
       const previousUpdates = JSON.stringify(config.updates || {});
       await appSettings.save(requestedSettings);
       const settings = await appSettings.getPublic();
@@ -251,7 +257,7 @@ module.exports = function createAdminRoutes({ accountService, appSettings, backu
       }
       syncYtDlpLibrary(config);
       const ytdlpChanged = previousYtDlp !== JSON.stringify(config.ytdlp || {});
-      const iptvChanged = previousIptv !== JSON.stringify(config.iptv || {});
+      const iptvChanged = previousIptv !== JSON.stringify({ ...config.iptv, recordingLibraryKey: undefined });
       const updatesChanged = previousUpdates !== JSON.stringify(config.updates || {});
       if (ytdlpChanged) {
         await mediaIndex.syncLibrariesFromConfig();
@@ -298,6 +304,7 @@ module.exports = function createAdminRoutes({ accountService, appSettings, backu
       }
       res.json({
         settings,
+        recordingLibraries: recordingLibraries(config).map(({ key, title }) => ({ key, title })),
         branding: branding.status()
       });
     } catch (err) {
@@ -586,9 +593,12 @@ module.exports = function createAdminRoutes({ accountService, appSettings, backu
       const { accountsById } = await loadHistorySubjects(accountService);
       const shared = librarySharing ? await librarySharing.availableLibraries(req) : [];
       const libraryIndex = createProgressLibraryIndex(mediaIndex, librarySharing, req, shared);
-      const items = await progress.currentlyPlaying(libraryIndex, metadata, req.authToken, req.authParamName);
+      const [items, hostedStreams] = await Promise.all([
+        progress.currentlyPlaying(libraryIndex, metadata, req.authToken, req.authParamName),
+        sharedPlayback.currentlyPlaying(mediaIndex, progress, metadata, req)
+      ]);
       res.json({
-        items: items.map((item) => {
+        items: [...items.map((item) => {
           const account = accountsById.get(item.userId);
           return {
             ...item,
@@ -597,7 +607,7 @@ module.exports = function createAdminRoutes({ accountService, appSettings, backu
               username: account ? account.username : item.userId
             }
           };
-        })
+        }), ...hostedStreams].sort((a, b) => a.activeAgoSeconds - b.activeAgoSeconds)
       });
     } catch (err) {
       next(err);

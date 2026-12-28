@@ -50,6 +50,7 @@ const state = {
   iptvEnabled: false,
   iptvGuideStart: null,
   iptvGuide: null,
+  iptvProgrammeSelection: null,
   iptvBufferSeconds: 180,
   iptvSegmentSeconds: 6,
   iptvGuidePinnedToNow: true,
@@ -118,6 +119,20 @@ const els = {
   liveTvEarlier: document.getElementById("liveTvEarlier"),
   liveTvNow: document.getElementById("liveTvNow"),
   liveTvLater: document.getElementById("liveTvLater"),
+  liveTvRecordings: document.getElementById("liveTvRecordings"),
+  iptvProgrammeOverlay: document.getElementById("iptvProgrammeOverlay"),
+  iptvProgrammeTitle: document.getElementById("iptvProgrammeTitle"),
+  iptvProgrammeTime: document.getElementById("iptvProgrammeTime"),
+  iptvProgrammeDescription: document.getElementById("iptvProgrammeDescription"),
+  iptvProgrammeStatus: document.getElementById("iptvProgrammeStatus"),
+  iptvWatchProgramme: document.getElementById("iptvWatchProgramme"),
+  iptvRecordProgramme: document.getElementById("iptvRecordProgramme"),
+  iptvCancelProgramme: document.getElementById("iptvCancelProgramme"),
+  closeIptvProgramme: document.getElementById("closeIptvProgramme"),
+  iptvRecordingsOverlay: document.getElementById("iptvRecordingsOverlay"),
+  iptvRecordingsStatus: document.getElementById("iptvRecordingsStatus"),
+  iptvRecordingsList: document.getElementById("iptvRecordingsList"),
+  closeIptvRecordings: document.getElementById("closeIptvRecordings"),
   streamQueuesView: document.getElementById("streamQueuesView"),
   newStreamQueue: document.getElementById("newStreamQueue"),
   streamQueueEmpty: document.getElementById("streamQueueEmpty"),
@@ -159,6 +174,8 @@ const els = {
   posterStatus: document.getElementById("posterStatus"),
   detailsCategory: document.getElementById("detailsCategory"),
   detailsTitle: document.getElementById("detailsTitle"),
+  detailsSourceLabel: document.getElementById("detailsSourceLabel"),
+  detailsSourceSelect: document.getElementById("detailsSourceSelect"),
   detailsSubtitle: document.getElementById("detailsSubtitle"),
   detailsProgress: document.getElementById("detailsProgress"),
   detailsProgressFill: document.getElementById("detailsProgressFill"),
@@ -599,6 +616,7 @@ const els = {
   settingsIptvHdHomeRunUrl: document.getElementById("settingsIptvHdHomeRunUrl"),
   settingsIptvGuideLabel: document.getElementById("settingsIptvGuideLabel"),
   settingsIptvGuideUrl: document.getElementById("settingsIptvGuideUrl"),
+  settingsIptvRecordingLibrary: document.getElementById("settingsIptvRecordingLibrary"),
   settingsIptvRefreshHours: document.getElementById("settingsIptvRefreshHours"),
   settingsIptvBufferSeconds: document.getElementById("settingsIptvBufferSeconds"),
   settingsIptvSegmentSeconds: document.getElementById("settingsIptvSegmentSeconds"),
@@ -674,6 +692,8 @@ let webPlaybackSessionId = 0;
 let activePlaybackSequence = null;
 let webProgressLastReportedAt = 0;
 let webProgressRequest = null;
+let sharedPlaybackLastReportedAt = 0;
+let sharedPlaybackReleasePromise = null;
 let seekEndRecoveryAttempted = false;
 let videoLastObservedAt = 0;
 let videoLastObservedSeconds = 0;
@@ -706,6 +726,8 @@ let liveTvRefreshPromise = null;
 let liveTvRequestId = 0;
 let searchRequestId = 0;
 let searchAbortController = null;
+let detailsRequestId = 0;
+let detailSources = [];
 let routeRenderDepth = 0;
 let userHistoryItems = [];
 let userHistoryNextOffset = null;
@@ -830,6 +852,25 @@ els.liveTvEarlier.addEventListener("click", () => shiftLiveTvGuide(-1));
 els.liveTvNow.addEventListener("click", () => openLiveTv(new Date(), true));
 els.liveTvLater.addEventListener("click", () => shiftLiveTvGuide(1));
 els.liveTvFilter.addEventListener("input", filterLiveTvChannels);
+els.liveTvRecordings.addEventListener("click", openIptvRecordings);
+els.closeIptvRecordings.addEventListener("click", closeIptvRecordings);
+els.closeIptvProgramme.addEventListener("click", closeIptvProgramme);
+els.iptvWatchProgramme.addEventListener("click", () => {
+  const selection = state.iptvProgrammeSelection;
+  if (!selection) return;
+  closeIptvProgramme();
+  const now = Date.now();
+  const current = Date.parse(selection.programme.start) <= now && now < Date.parse(selection.programme.stop);
+  playIptvChannel(selection.channel, current ? selection.programme : null);
+});
+els.iptvRecordProgramme.addEventListener("click", () => updateIptvProgrammeRecording(false));
+els.iptvCancelProgramme.addEventListener("click", () => updateIptvProgrammeRecording(true));
+els.iptvProgrammeOverlay.addEventListener("click", (event) => {
+  if (event.target === els.iptvProgrammeOverlay) closeIptvProgramme();
+});
+els.iptvRecordingsOverlay.addEventListener("click", (event) => {
+  if (event.target === els.iptvRecordingsOverlay) closeIptvRecordings();
+});
 els.closeDownloadPanel.addEventListener("click", closeDownloadPanel);
 els.downloadForm.addEventListener("submit", startYtDlpDownload);
 els.downloadChannel.addEventListener("click", downloadYtDlpChannel);
@@ -1233,6 +1274,14 @@ document.addEventListener("keydown", (event) => {
     closeIptvMatcher();
     return;
   }
+  if (!els.iptvProgrammeOverlay.classList.contains("hidden")) {
+    closeIptvProgramme();
+    return;
+  }
+  if (!els.iptvRecordingsOverlay.classList.contains("hidden")) {
+    closeIptvRecordings();
+    return;
+  }
   if (!els.adminPanelOverlay.classList.contains("hidden")) {
     closeAdminPanel();
     return;
@@ -1464,6 +1513,9 @@ async function refreshSharedLibraries() {
   state.homeCache.clear();
   const isUnavailable = (key) => isSharedLibrary(key) && !shares.some((library) => library.key === key);
   if (isUnavailable(state.selected?.mediaType)) closeDetails();
+  else if (detailSources.length && state.selected) {
+    renderDetailSources(detailSources.filter(({ item }) => !isUnavailable(item.mediaType)), state.selected);
+  }
   if (isUnavailable(route.libraryKey)) {
     navigation.navigate(navigation.homePath(state.homeMode), { replace: true });
     await loadHome();
@@ -2249,6 +2301,8 @@ async function openDetails(item, detailOptions = {}) {
     return;
   }
 
+  const requestId = ++detailsRequestId;
+  const current = () => requestId === detailsRequestId;
   if (item.itemType !== "image") {
     hideImageViewer();
   }
@@ -2256,6 +2310,11 @@ async function openDetails(item, detailOptions = {}) {
   state.selected = item;
   state.selectedPlaybackSequence = detailOptions.playbackSequence || null;
   state.options = null;
+  if (detailOptions.sources) {
+    renderDetailSources(detailOptions.sources, item);
+  } else {
+    renderDetailSources([], item);
+  }
   els.copyStatus.textContent = "";
   hideManualCopyUrl();
   els.detailsCategory.textContent = item.category;
@@ -2293,6 +2352,21 @@ async function openDetails(item, detailOptions = {}) {
   els.detailsPanel.setAttribute("aria-hidden", "false");
   updatePlaybackControls();
 
+  if (!state.libraryViewToken && item.itemType !== "image" && !detailOptions.sources) {
+    const sourcesRequest = loadDetailSources(item);
+    if (isSharedLibrary(item.mediaType) && !detailOptions.preferSelected && !detailOptions.playbackSequence) {
+      const sources = await sourcesRequest;
+      if (!current()) return;
+      const local = sources.find((source) => !isSharedLibrary(source.item.mediaType));
+      if (local) return openDetails(local.item, { sources });
+      renderDetailSources(sources, item);
+    } else {
+      sourcesRequest.then((sources) => {
+        if (current()) renderDetailSources(sources, item);
+      });
+    }
+  }
+
   if (state.libraryViewToken) {
     if (item.itemType === "image" && detailsImageUrl) {
       showImageViewer(detailsImageUrl, item.title);
@@ -2309,6 +2383,7 @@ async function openDetails(item, detailOptions = {}) {
       showImageViewer(detailsImageUrl, item.title);
     }
     const options = await api(`/api/catalog/${item.mediaType}/${item.id}/options`);
+    if (!current()) return;
     state.options = options;
     state.selected = {
       ...state.selected,
@@ -2332,10 +2407,11 @@ async function openDetails(item, detailOptions = {}) {
     return;
   }
 
-  loadMetadata(item);
+  loadMetadata(item, requestId);
 
   if (!isPlaybackReady() && !isSharedLibrary(item.mediaType)) {
     const progress = await api(`/api/progress/${item.mediaType}/${item.id}`).catch(() => null);
+    if (!current()) return;
     state.selected = {
       ...state.selected,
       filePath: item.filePath,
@@ -2358,6 +2434,7 @@ async function openDetails(item, detailOptions = {}) {
     api(`/api/catalog/${item.mediaType}/${item.id}/options`),
     api(`/api/progress/${item.mediaType}/${item.id}`)
   ]);
+  if (!current()) return;
   state.options = options;
   const displayTitle = state.selected.title || options.item.title;
   state.selected = {
@@ -2383,6 +2460,40 @@ async function openDetails(item, detailOptions = {}) {
   updateDetailsAdminControls();
   updatePlaybackControls();
 }
+
+async function loadDetailSources(item) {
+  try {
+    const data = await api(`/api/catalog/sources/${encodeURIComponent(item.mediaType)}/${encodeURIComponent(item.id)}`);
+    return Array.isArray(data.sources) ? data.sources : [];
+  } catch (err) {
+    console.warn("Could not check media sources.", err);
+    return [];
+  }
+}
+
+function renderDetailSources(sources, item) {
+  detailSources = sources;
+  const select = els.detailsSourceSelect;
+  select.replaceChildren();
+  els.detailsSourceLabel.classList.toggle("hidden", sources.length < 2);
+  for (const source of sources) {
+    const option = document.createElement("option");
+    option.value = mediaKey(source.item);
+    option.textContent = source.label;
+    option.selected = mediaKey(source.item) === mediaKey(item);
+    select.appendChild(option);
+  }
+}
+
+els.detailsSourceSelect.addEventListener("change", () => {
+  const source = detailSources.find((entry) => mediaKey(entry.item) === els.detailsSourceSelect.value);
+  if (!source || isSelectedKey(mediaKey(source.item))) return;
+  openDetails(source.item, { sources: detailSources }).catch((err) => {
+    if (isSelectedKey(mediaKey(source.item))) {
+      els.copyStatus.textContent = err.message || "Could not load the selected server.";
+    }
+  });
+});
 
 function rowSection(title, count, items, libraryKey, options = {}) {
   const section = document.createElement("section");
@@ -2547,6 +2658,10 @@ async function refreshSeasonArtwork(mediaType, show, button, seasonNumber = null
       await openShowView(mediaType, show.id, { seasonArtworkVersion });
     } else {
       await openSeasonView(mediaType, show.id, seasonNumber, { seasonArtworkVersion });
+    }
+    const unavailable = (result.seasons || []).filter((season) => season.source !== "season");
+    if (unavailable.length) {
+      window.alert(`Season artwork was unavailable for:\n${unavailable.map((season) => `Season ${season.season}: ${season.reason || "No season poster returned."}`).join("\n")}`);
     }
   } catch (err) {
     button.disabled = false;
@@ -2981,6 +3096,7 @@ async function refreshLiveTvGuide(options = {}) {
     state.iptvSegmentSeconds = Number(guide.segmentSeconds) || 6;
     filterLiveTvChannels();
     restoreLiveTvScroll(previousScroll);
+    if (!els.iptvRecordingsOverlay.classList.contains("hidden")) refreshIptvRecordings();
   } catch (err) {
     els.liveTvStatus.textContent = err.message || "The TV guide could not be loaded.";
   }
@@ -2993,6 +3109,8 @@ function shiftLiveTvGuide(hours) {
 
 function hideLiveTvView() {
   stopLiveTvAutoRefresh();
+  closeIptvProgramme();
+  closeIptvRecordings();
   liveTvRequestId += 1;
   document.body.classList.remove("live-tv-page");
   els.liveTvView.classList.add("hidden");
@@ -3089,7 +3207,7 @@ function renderLiveTvGuide(guide) {
     track.innerHTML = guideProgrammeBlocks(channel, startMs, endMs, durationMs);
     track.querySelectorAll("[data-programme-index]").forEach((button) => {
       const programme = channel.programmes[Number(button.dataset.programmeIndex)];
-      button.addEventListener("click", () => playIptvChannel(channel, programme));
+      button.addEventListener("click", () => programme ? openIptvProgramme(channel, programme) : playIptvChannel(channel));
     });
     addGuideNowLine(track, startMs, endMs);
     row.append(channelCell, track);
@@ -3123,10 +3241,13 @@ function guideProgrammeBlocks(channel, startMs, endMs, durationMs) {
     const left = ((programmeStart - startMs) / durationMs) * 100;
     const width = Math.max(0.8, ((programmeEnd - programmeStart) / durationMs) * 100);
     const current = Date.now() >= Date.parse(programme.start) && Date.now() < Date.parse(programme.stop);
+    const recording = programme.recording;
+    const recordingLabel = recording && ["scheduled", "recording", "completed", "failed"].includes(recording.status)
+      ? `<span class="guide-recording-label">${escapeHtml(iptvRecordingStatus(recording))}</span>` : "";
     return `
-      <button class="guide-programme${current ? " current" : ""}" type="button" data-programme-index="${index}" style="left:${left}%;width:${width}%" title="${escapeHtml(programme.description || programme.title)}">
+      <button class="guide-programme${current ? " current" : ""}${recordingLabel ? ` recording-${escapeHtml(recording.status)}` : ""}" type="button" data-programme-index="${index}" style="left:${left}%;width:${width}%" title="${escapeHtml(programme.description || programme.title)}">
         <strong>${escapeHtml(programme.title)}</strong>
-        <span>${escapeHtml(new Date(programme.start).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }))}${programme.category ? ` - ${escapeHtml(programme.category)}` : ""}</span>
+        ${recordingLabel || `<span>${escapeHtml(new Date(programme.start).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }))}${programme.category ? ` - ${escapeHtml(programme.category)}` : ""}</span>`}
       </button>
     `;
   }).join("");
@@ -3147,6 +3268,120 @@ function roundedGuideStart(date) {
   const rounded = new Date(date);
   rounded.setMinutes(0, 0, 0);
   return rounded;
+}
+
+function iptvRecordingStatus(recording) {
+  return {
+    scheduled: "Recording scheduled",
+    recording: "Recording now",
+    completed: "Recorded",
+    failed: "Recording failed",
+    cancelled: "Recording cancelled"
+  }[recording.status] || recording.status;
+}
+
+function openIptvProgramme(channel, programme) {
+  state.iptvProgrammeSelection = { channel, programme };
+  const recording = programme.recording;
+  const ended = Date.parse(programme.stop) <= Date.now();
+  const alreadyRecorded = recording && ["scheduled", "recording", "completed"].includes(recording.status);
+  els.iptvProgrammeTitle.textContent = programme.title;
+  els.iptvProgrammeTime.textContent = `${channel.name} · ${formatDate(programme.start)} – ${formatDate(programme.stop)}`;
+  els.iptvProgrammeDescription.textContent = [programme.subtitle, programme.description].filter(Boolean).join("\n");
+  els.iptvProgrammeStatus.textContent = recording
+    ? [iptvRecordingStatus(recording), recording.error].filter(Boolean).join(". ")
+    : ended ? "This programme has ended." : !state.iptvGuide.recordingEnabled ? "Set a recordings library in IPTV settings to enable recording." : "";
+  els.iptvRecordProgramme.classList.toggle("hidden", Boolean(alreadyRecorded));
+  els.iptvRecordProgramme.textContent = !ended && Date.parse(programme.start) <= Date.now() ? "Record remainder" : "Record";
+  els.iptvRecordProgramme.disabled = ended || !state.iptvGuide.recordingEnabled;
+  els.iptvCancelProgramme.classList.toggle("hidden", !recording?.canCancel);
+  els.iptvCancelProgramme.disabled = false;
+  els.iptvProgrammeOverlay.classList.remove("hidden");
+  els.iptvProgrammeOverlay.setAttribute("aria-hidden", "false");
+  els.iptvWatchProgramme.focus({ preventScroll: true });
+}
+
+function closeIptvProgramme() {
+  state.iptvProgrammeSelection = null;
+  els.iptvProgrammeOverlay.classList.add("hidden");
+  els.iptvProgrammeOverlay.setAttribute("aria-hidden", "true");
+}
+
+async function updateIptvProgrammeRecording(cancel) {
+  const selection = state.iptvProgrammeSelection;
+  if (!selection) return;
+  const { channel, programme } = selection;
+  els.iptvRecordProgramme.disabled = true;
+  els.iptvCancelProgramme.disabled = true;
+  els.iptvProgrammeStatus.textContent = cancel ? "Cancelling recording..." : "Scheduling recording...";
+  try {
+    const data = cancel
+      ? await api(`/api/iptv/recordings/${encodeURIComponent(programme.recording.id)}`, state.token, { method: "DELETE" })
+      : await api("/api/iptv/recordings", state.token, { method: "POST", body: JSON.stringify({ channelId: channel.id, start: programme.start }) });
+    if (state.iptvProgrammeSelection === selection) {
+      openIptvProgramme(channel, { ...programme, recording: data.recording });
+    }
+    await refreshLiveTvGuide({ preserveScroll: true });
+  } catch (err) {
+    if (state.iptvProgrammeSelection === selection) {
+      els.iptvProgrammeStatus.textContent = err.message || "Could not update the recording.";
+      els.iptvRecordProgramme.disabled = false;
+      els.iptvCancelProgramme.disabled = false;
+    }
+  }
+}
+
+function openIptvRecordings() {
+  els.iptvRecordingsOverlay.classList.remove("hidden");
+  els.iptvRecordingsOverlay.setAttribute("aria-hidden", "false");
+  els.iptvRecordingsList.replaceChildren();
+  els.iptvRecordingsStatus.textContent = "Loading recordings...";
+  els.closeIptvRecordings.focus({ preventScroll: true });
+  refreshIptvRecordings();
+}
+
+function closeIptvRecordings() {
+  els.iptvRecordingsOverlay.classList.add("hidden");
+  els.iptvRecordingsOverlay.setAttribute("aria-hidden", "true");
+}
+
+async function refreshIptvRecordings() {
+  try {
+    const { recordings } = await api("/api/iptv/recordings");
+    if (els.iptvRecordingsOverlay.classList.contains("hidden")) return;
+    const pending = recordings.filter((recording) => ["scheduled", "recording"].includes(recording.status))
+      .sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
+    const history = recordings.filter((recording) => !["scheduled", "recording"].includes(recording.status))
+      .sort((a, b) => Date.parse(b.start) - Date.parse(a.start));
+    els.iptvRecordingsStatus.textContent = recordings.length ? "Completed recordings are available in the configured library." : "No recordings yet.";
+    els.iptvRecordingsList.replaceChildren(...[...pending, ...history].map(renderIptvRecording));
+  } catch (err) {
+    els.iptvRecordingsStatus.textContent = err.message || "Could not load recordings.";
+  }
+}
+
+function renderIptvRecording(recording) {
+  const row = document.createElement("div");
+  row.className = "iptv-recording-row";
+  row.innerHTML = `<div><strong>${escapeHtml(recording.title)}</strong><p class="status">${escapeHtml(recording.channelName)} · ${escapeHtml(formatDate(recording.start))}</p><p>${escapeHtml(iptvRecordingStatus(recording))}${recording.error ? ` · ${escapeHtml(recording.error)}` : ""}</p></div>`;
+  if (recording.canCancel) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary-button compact-button";
+    button.textContent = "Cancel recording";
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        await api(`/api/iptv/recordings/${encodeURIComponent(recording.id)}`, state.token, { method: "DELETE" });
+        await refreshLiveTvGuide({ preserveScroll: true });
+      } catch (err) {
+        els.iptvRecordingsStatus.textContent = err.message || "Could not cancel recording.";
+        button.disabled = false;
+      }
+    });
+    row.appendChild(button);
+  }
+  return row;
 }
 
 function playIptvChannel(channel, programme = null) {
@@ -3798,16 +4033,19 @@ function renderLibraryShares(direction, shares) {
           <h3>${escapeHtml(share.name)}</h3>
           <p class="library-path">${escapeHtml(stateLabel)}</p>
           <p class="library-path">${escapeHtml(share.libraries.map((library) => library.available === false ? `${library.title} (offline)` : library.title).join(", "))}</p>
+          ${direction === "outgoing" ? `<p class="library-path">${escapeHtml(String(share.activeStreams || 0))} / ${escapeHtml(share.streamLimit == null ? "Unlimited" : String(share.streamLimit))} active streams</p>` : ""}
         </div>
         <div class="library-card-actions">
           ${share.url ? '<button type="button" class="secondary-button compact-button" data-action="copy">Copy URL</button>' : ""}
           <button type="button" class="secondary-button compact-button" data-action="rename">Rename</button>
+          ${direction === "outgoing" ? '<button type="button" class="secondary-button compact-button" data-action="limit">Edit limit</button>' : ""}
           <button type="button" class="secondary-button compact-button" data-action="revoke">Revoke</button>
         </div>
       </div>
     `;
     cardElement.querySelector('[data-action="copy"]')?.addEventListener("click", () => copyText(share.url));
     cardElement.querySelector('[data-action="rename"]').addEventListener("click", () => changeLibraryShare(direction, share, "PUT"));
+    cardElement.querySelector('[data-action="limit"]')?.addEventListener("click", () => editLibraryShareLimit(share));
     cardElement.querySelector('[data-action="revoke"]').addEventListener("click", () => changeLibraryShare(direction, share, "DELETE"));
     list.appendChild(cardElement);
   }
@@ -3819,7 +4057,7 @@ async function saveLibraryShare(event) {
   const data = new FormData(form);
   const outgoing = form.id === "createLibraryShare";
   const body = outgoing
-    ? { name: data.get("name"), origin: data.get("origin"), libraryKeys: data.getAll("libraryKeys") }
+    ? { name: data.get("name"), origin: data.get("origin"), libraryKeys: data.getAll("libraryKeys"), streamLimit: data.get("streamLimit") || null }
     : { name: data.get("name"), url: data.get("url") };
   const button = form.querySelector("button[type=submit]");
   const status = document.getElementById("librarySharingStatus");
@@ -3840,14 +4078,23 @@ async function saveLibraryShare(event) {
   }
 }
 
-async function changeLibraryShare(direction, share, method) {
-  const name = method === "PUT" ? window.prompt("Share name", share.name)?.trim() : null;
-  if (method === "PUT" && (!name || name === share.name)) return;
+function editLibraryShareLimit(share) {
+  const value = window.prompt("Maximum concurrent streams for this share (blank for unlimited)", share.streamLimit ?? "");
+  if (value === null) return;
+  changeLibraryShare("outgoing", share, "PUT", { streamLimit: value.trim() || null });
+}
+
+async function changeLibraryShare(direction, share, method, changes = null) {
+  if (method === "PUT" && !changes) {
+    const name = window.prompt("Share name", share.name)?.trim();
+    if (!name || name === share.name) return;
+    changes = { name };
+  }
   if (method === "DELETE" && !window.confirm(`Revoke “${share.name}”?`)) return;
   const status = document.getElementById("librarySharingStatus");
   try {
     await api(`/api/admin/library-sharing/${direction}/${encodeURIComponent(share.id)}`, state.token, {
-      method, ...(name && { body: JSON.stringify({ name }) })
+      method, ...(changes && { body: JSON.stringify(changes) })
     });
     await loadLibrarySharing();
     await refreshSharedLibraries();
@@ -5082,7 +5329,7 @@ async function loadSettings() {
   els.settingsStatus.textContent = "Loading settings...";
   try {
     const data = await api("/api/admin/settings");
-    fillSettingsForm(data.settings || {}, data.branding || null);
+    fillSettingsForm(data.settings || {}, data.branding || null, data.recordingLibraries || []);
     updateSettingsVisibility();
     await Promise.all([refreshUpdateStatus(), refreshYtDlpAdminStatus()]);
     els.settingsStatus.textContent = "";
@@ -5091,7 +5338,7 @@ async function loadSettings() {
   }
 }
 
-function fillSettingsForm(settings, branding = null) {
+function fillSettingsForm(settings, branding = null, recordingLibraries = []) {
   const logging = settings.logging || {};
   const indexScan = settings.indexScan || {};
   const metadata = settings.metadata || {};
@@ -5159,6 +5406,9 @@ function fillSettingsForm(settings, branding = null) {
   els.settingsIptvPlaylistUrl.value = iptv.playlistUrl || "";
   els.settingsIptvHdHomeRunUrl.value = iptv.hdHomeRunUrl || "";
   els.settingsIptvGuideUrl.value = iptv.guideUrl || "";
+  els.settingsIptvRecordingLibrary.innerHTML = '<option value="">Recording disabled</option>' + recordingLibraries
+    .map((library) => `<option value="${escapeHtml(library.key)}">${escapeHtml(library.title)}</option>`).join("");
+  els.settingsIptvRecordingLibrary.value = recordingLibraries.some((library) => library.key === iptv.recordingLibraryKey) ? iptv.recordingLibraryKey : "";
   state.iptvChannelMappings = { ...(iptv.channelMappings || {}) };
   state.iptvChannelDeinterlaceModes = { ...(iptv.channelDeinterlaceModes || {}) };
   els.settingsIptvRefreshHours.value = Math.max(1, Math.round((iptv.refreshIntervalSeconds ?? 86400) / 3600));
@@ -5191,7 +5441,7 @@ async function saveSettings(event) {
       method: "PUT",
       body: JSON.stringify({ settings: settingsFromForm() })
     });
-    fillSettingsForm(result.settings || {}, result.branding || null);
+    fillSettingsForm(result.settings || {}, result.branding || null, result.recordingLibraries || []);
     applyFeatures({
       iptv: Boolean(result.settings && result.settings.iptv && result.settings.iptv.enabled),
       ytdlp: Boolean(result.settings && result.settings.ytdlp && result.settings.ytdlp.enabled)
@@ -5749,6 +5999,7 @@ function settingsFromForm() {
       playlistUrl: els.settingsIptvPlaylistUrl.value.trim(),
       hdHomeRunUrl: els.settingsIptvHdHomeRunUrl.value.trim(),
       guideUrl: els.settingsIptvGuideUrl.value.trim(),
+      recordingLibraryKey: els.settingsIptvRecordingLibrary.value,
       channelMappings: { ...state.iptvChannelMappings },
       deinterlaceMode: els.settingsIptvDeinterlaceMode.value,
       channelDeinterlaceModes: { ...state.iptvChannelDeinterlaceModes },
@@ -6527,7 +6778,7 @@ async function refreshCurrentlyPlaying() {
       row.innerHTML = `
         <div class="currently-playing-heading">
           <div>
-            <strong>${escapeHtml(item.user && item.user.username || "Unknown")}</strong>
+            <strong>${escapeHtml(item.user && item.user.username || "Unknown")}${item.sharedPlayback ? " (Shared library)" : ""}</strong>
             <span>${escapeHtml(item.title || "Unknown media")}</span>
           </div>
           <span>${escapeHtml(formatActiveAgo(item.activeAgoSeconds))}</span>
@@ -6539,6 +6790,7 @@ async function refreshCurrentlyPlaying() {
           <span>${escapeHtml(formatDuration(position))} / ${escapeHtml(duration ? formatDuration(duration) : "unknown")}</span>
           <span>${escapeHtml(`${percent}%`)}</span>
         </div>
+        ${item.sharedPlayback && item.filePath ? `<p class="library-path">${escapeHtml(item.filePath)}</p>` : ""}
       `;
       els.currentlyPlayingList.appendChild(row);
     });
@@ -7444,11 +7696,11 @@ function libraryTitle(mediaType) {
   return row ? row.title : mediaType;
 }
 
-async function loadMetadata(item) {
+async function loadMetadata(item, requestId = detailsRequestId) {
   const selectedKey = mediaKey(item);
   try {
     const metadata = await api(`/api/catalog/${item.mediaType}/${item.id}/metadata`);
-    if (!isSelectedKey(selectedKey) || !metadata.available) {
+    if (requestId !== detailsRequestId || !isSelectedKey(selectedKey) || !metadata.available) {
       return;
     }
 
@@ -7469,7 +7721,7 @@ async function loadMetadata(item) {
 
     if (metadata.posterUrl) {
       if (!state.selected.thumbnailUrl) {
-        setPosterImage(els.detailsPoster, metadata.posterUrl);
+        setPosterImage(els.detailsPoster, state.selected.preferredArtworkUrl || metadata.posterUrl);
       }
       state.selected = {
         ...state.selected,
@@ -10124,6 +10376,13 @@ async function openWebPlayer(url, options = {}) {
   } else {
     closePlayer({ navigate: false });
   }
+  if (isSharedLibrary(options.mediaType)) {
+    const openingSession = webPlaybackSessionId;
+    if (sharedPlaybackReleasePromise) await sharedPlaybackReleasePromise;
+    if (openingSession !== webPlaybackSessionId) return;
+    url = new URL(url, window.location.origin);
+    url.searchParams.set("shareSession", Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join(""));
+  }
   webPlaybackNeedsRenewal = false;
   activeWebPlaybackRequest = options.mediaType && options.mediaId && !options.live
     ? {
@@ -10145,6 +10404,7 @@ async function openWebPlayer(url, options = {}) {
     : null;
   activePlaybackSequence = options.playbackSequence || null;
   webProgressLastReportedAt = 0;
+  sharedPlaybackLastReportedAt = 0;
   resetVideoEndTracking();
   const resumeSeconds = Math.max(0, Number(options.resumeSeconds) || 0);
   const fallbackUrl = options.fallbackUrl ? options.fallbackUrl.toString() : "";
@@ -10241,6 +10501,11 @@ async function openWebPlayer(url, options = {}) {
       hlsPlayer = player;
       player.on(window.Hls.Events.ERROR, (event, data) => {
         if (!data || !data.fatal) {
+          return;
+        }
+        if (isSharedLibrary(options.mediaType) && Number(data.response?.code) === 429) {
+          webPlaybackNeedsRenewal = true;
+          setPlayerStatus("The shared server has reached its concurrent stream limit. Press play to try again.");
           return;
         }
         if (!isFallback) {
@@ -10436,6 +10701,7 @@ function closePlayer(options = {}) {
     els.webPlayer.removeAttribute("src");
     els.webPlayer.load();
   }
+  releaseSharedPlayback(activeWebPlaybackRequest);
 
   els.playerOverlay.classList.add("hidden");
   els.playerOverlay.classList.remove("live-player");
@@ -11783,6 +12049,56 @@ function clampFloatingPlayersToViewport() {
   clampFloatingPlayerToViewport(els.videoMiniPlayer);
 }
 
+function sharedPlaybackActivityUrl(request) {
+  if (!request || !isSharedLibrary(request.options.mediaType)) return null;
+  const streamUrl = new URL(request.url, window.location.origin);
+  const token = streamUrl.searchParams.get("playbackToken");
+  const session = streamUrl.searchParams.get("shareSession");
+  if (!token || !session) return null;
+  const url = new URL("/api/shared-streams/activity", streamUrl.origin);
+  url.searchParams.set("playbackToken", token);
+  url.searchParams.set("shareSession", session);
+  return url;
+}
+
+function sendSharedPlaybackActivity(url, body, keepalive = false) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3000);
+  return fetch(url, {
+    method: "POST",
+    credentials: "omit",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    keepalive,
+    signal: controller.signal
+  }).catch(() => null).finally(() => clearTimeout(timeout));
+}
+
+function reportSharedPlaybackActivity(positionSeconds, durationSeconds, force) {
+  const request = activeWebPlaybackRequest;
+  const url = sharedPlaybackActivityUrl(request);
+  if (!url || request.sharedPlaybackEnded) return;
+  const now = Date.now();
+  if (!force && now - sharedPlaybackLastReportedAt < 5_000) return;
+  sharedPlaybackLastReportedAt = now;
+  sendSharedPlaybackActivity(url, { positionSeconds, durationSeconds });
+}
+
+function releaseSharedPlayback(request) {
+  const url = sharedPlaybackActivityUrl(request);
+  if (!url || request.sharedPlaybackEnded) return;
+  request.sharedPlaybackEnded = true;
+  const release = sendSharedPlaybackActivity(url, { ended: true }, true);
+  sharedPlaybackReleasePromise = release;
+  release.finally(() => {
+    if (sharedPlaybackReleasePromise === release) sharedPlaybackReleasePromise = null;
+  });
+}
+
+window.addEventListener("pagehide", (event) => {
+  if (!event.persisted) releaseSharedPlayback(activeWebPlaybackRequest);
+});
+
 function reportWebPlaybackProgress(force = false, positionOverride = null) {
   if (!activePlaybackMedia) {
     return webProgressRequest;
@@ -11796,6 +12112,7 @@ function reportWebPlaybackProgress(force = false, positionOverride = null) {
     || durationSeconds <= 0) {
     return null;
   }
+  reportSharedPlaybackActivity(positionSeconds, durationSeconds, force);
   const now = Date.now();
   if (!force && now - webProgressLastReportedAt < 5_000) {
     return null;
@@ -11885,7 +12202,10 @@ async function handleWebPlayerEnded() {
   }
 
   webPlaybackNeedsRenewal = Boolean(activeWebPlaybackRequest);
-  await reportWebPlaybackProgress(true);
+  const endedRequest = activeWebPlaybackRequest;
+  const endedProgress = reportWebPlaybackProgress(true);
+  releaseSharedPlayback(endedRequest);
+  await endedProgress;
   await refreshSelectedProgress().catch(() => null);
   if (webPlaybackSessionId !== endedSessionId || els.webPlayer.dataset.autoAdvance !== "true" || autoAdvanceInFlight) {
     return;
@@ -11917,7 +12237,7 @@ async function handleWebPlayerEnded() {
       ...nextItem,
       category: libraryTitle(nextItem.mediaType),
       posterUrl: nextItem.posterUrl || currentArtwork
-    }, { playbackSequence });
+    }, { playbackSequence, preferSelected: true });
     if (webPlaybackSessionId === transitionSessionId && isSelectedKey(mediaKey(nextItem))
       && state.selectedPlaybackSequence === playbackSequence) {
       await playStream({ fromStart: playbackSequence?.mode === "recent" });
@@ -12227,6 +12547,9 @@ function removeOnDeckCard(item) {
 }
 
 function closeDetails() {
+  detailsRequestId += 1;
+  detailSources = [];
+  els.detailsSourceLabel.classList.add("hidden");
   els.detailsPanel.classList.remove("open");
   els.detailsPanel.setAttribute("aria-hidden", "true");
   hideImageViewer();

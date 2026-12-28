@@ -8,6 +8,9 @@ const logger = require("../utils/logger");
 const DEFAULT_QUALITY = 82;
 const DEFAULT_MAX_CONCURRENT = Math.max(2, Math.min(4, availableProcessors()));
 
+// libvips can retain input file handles after conversion, preventing cleanup on Windows.
+if (process.platform === "win32") sharp.cache({ files: 0 });
+
 class StaticImageService {
   constructor(ffmpeg, options = {}) {
     this.ffmpeg = ffmpeg;

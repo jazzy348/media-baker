@@ -1,6 +1,6 @@
 {
   "name": "media-baker",
-  "version": "0.5.8",
+  "version": "0.5.9",
   "description": "Local media library indexer and HLS baking API.",
   "repository": {
     "type": "git",

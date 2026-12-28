@@ -724,10 +724,10 @@ class FFmpegService {
     }
   }
 
-  spawn(args) {
+  spawn(args, { stdin = "ignore" } = {}) {
     return spawn(this.ffmpegPath, args, {
       windowsHide: true,
-      stdio: ["ignore", "ignore", "pipe"]
+      stdio: [stdin, "ignore", "pipe"]
     });
   }
 

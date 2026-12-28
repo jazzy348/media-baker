@@ -5,6 +5,8 @@ const { DeezerMetadataProvider, MUSIC_METADATA_VERSION } = require("./deezerMeta
 const { CachedImageService } = require("./cachedImageService");
 const { StaticImageService } = require("./staticImageService");
 const { CustomMetadataClient, assetIdFromPath } = require("./customMetadataClient");
+const { MetadataWorkQueue } = require("./metadataWorkQueue");
+const { canonicalMetadataId } = require("../utils/metadataIdentity");
 const logger = require("../utils/logger");
 
 const TMDB_API_BASE = "https://api.themoviedb.org/3";
@@ -27,11 +29,16 @@ class MetadataService {
     this.missingRecheckInFlight = null;
     this.lastMissingRecheck = null;
     this.thumbnailInFlight = new Map();
+    this.work = new MetadataWorkQueue();
     this.seasonPosterInFlight = new Map();
     this.seasonPosterUnavailable = new Set();
   }
 
   async getForMedia(mediaType, mediaFile) {
+    return this.work.run("automatic", [recordKey(mediaType, mediaFile.id)], () => this.resolveForMedia(mediaType, mediaFile));
+  }
+
+  async resolveForMedia(mediaType, mediaFile) {
     let cached = await this.store.get(mediaType, mediaFile.id);
     if (cached) {
       if (this.config.enabled
@@ -45,7 +52,7 @@ class MetadataService {
         cached = await this.refreshIncompleteCustomRecord(mediaType, mediaFile, cached);
       }
       if (cached.found && !cached.posterFilename && !cached.posterUnavailable) {
-        cached = await this.ensurePosterForRecord(cached);
+        cached = await this.repairPosterForRecord(cached);
       }
       return toPublicRecord(cached, true);
     }
@@ -196,6 +203,11 @@ class MetadataService {
   }
 
   async ensureSeasonMetadataForShow(mediaType, show) {
+    if (!show?.id) return new Map();
+    return this.work.run("automatic", [recordKey(mediaType, show.id)], () => this.resolveSeasonMetadataForShow(mediaType, show));
+  }
+
+  async resolveSeasonMetadataForShow(mediaType, show) {
     const cached = await this.getCachedSeasonMetadata(mediaType, show);
     if (cached.size > 0 || metadataUnavailableReason(this.config) !== null) return cached;
 
@@ -269,6 +281,10 @@ class MetadataService {
     return this.store.searchRefs(query, mediaTypes, limit);
   }
 
+  async cachedMetadataIdentityRefs(kind, metadataId, mediaTypes) {
+    return this.store.metadataIdentityRefs(kind, metadataId, mediaTypes);
+  }
+
   async listPosterUnavailable(mediaIndex, limit) {
     const records = await this.store.listPosterUnavailable(limit);
     const files = mediaFileMap(await mediaIndex.snapshot());
@@ -290,6 +306,10 @@ class MetadataService {
   }
 
   async refreshForMedia(mediaType, mediaFile) {
+    return this.work.run("manual", [recordKey(mediaType, mediaFile.id)], () => this.refreshMediaRecord(mediaType, mediaFile));
+  }
+
+  async refreshMediaRecord(mediaType, mediaFile) {
     const unavailable = metadataUnavailableReason(this.config, isMusicMediaType(this.appConfig, mediaType));
     if (unavailable) {
       return unavailable;
@@ -314,6 +334,10 @@ class MetadataService {
   }
 
   async searchCandidatesForMedia(mediaType, mediaFile, input = {}) {
+    return this.work.run("manual", [], () => this.lookupCandidatesForMedia(mediaType, mediaFile, input));
+  }
+
+  async lookupCandidatesForMedia(mediaType, mediaFile, input) {
     const music = isMusicMediaType(this.appConfig, mediaType);
     const unavailable = metadataUnavailableReason(this.config, music);
     const defaultQuery = await this.queryForMedia(mediaType, mediaFile);
@@ -354,6 +378,10 @@ class MetadataService {
   }
 
   async matchProviderForMedia(mediaType, mediaFile, input = {}) {
+    return this.work.run("manual", [recordKey(mediaType, mediaFile.id)], () => this.matchMediaRecord(mediaType, mediaFile, input));
+  }
+
+  async matchMediaRecord(mediaType, mediaFile, input) {
     const music = isMusicMediaType(this.appConfig, mediaType);
     const unavailable = metadataUnavailableReason(this.config, music);
     if (unavailable) {
@@ -380,6 +408,13 @@ class MetadataService {
   }
 
   async matchProviderForShow(mediaType, showId, episodes, input = {}) {
+    const mediaFiles = Array.isArray(episodes) ? episodes.filter((episode) => episode && episode.id) : [];
+    const keys = [showId, ...mediaFiles.map((episode) => episode.id)].filter(Boolean)
+      .map((mediaId) => recordKey(mediaType, mediaId));
+    return this.work.run("manual", keys, () => this.matchShowRecords(mediaType, showId, mediaFiles, input));
+  }
+
+  async matchShowRecords(mediaType, showId, mediaFiles, input) {
     const unavailable = metadataUnavailableReason(this.config);
     if (unavailable) {
       return unavailable;
@@ -390,7 +425,6 @@ class MetadataService {
       throw new Error("providerId is required");
     }
 
-    const mediaFiles = Array.isArray(episodes) ? episodes.filter((episode) => episode && episode.id) : [];
     if (!showId || mediaFiles.length === 0) {
       throw new Error("TV show episodes are required");
     }
@@ -405,7 +439,6 @@ class MetadataService {
 
     for (const record of records) {
       await this.store.save(record);
-      this.thumbnailInFlight.delete(recordKey(mediaType, record.mediaId));
     }
 
     const matchStatuses = records.slice(1).map((record) => episodeMatchStatus(parseSourceJson(record.sourceJson)));
@@ -532,6 +565,11 @@ class MetadataService {
 
   async setPosterForMedia(mediaType, mediaFile, source, options = {}) {
     const mediaId = options.mediaId || mediaFile.id;
+    return this.work.run("manual", [recordKey(mediaType, mediaId)], () => this.updatePosterForMedia(mediaType, mediaFile, source, options));
+  }
+
+  async updatePosterForMedia(mediaType, mediaFile, source, options) {
+    const mediaId = options.mediaId || mediaFile.id;
     const posterFilename = await this.cacheManualPoster(mediaType, mediaId, source);
     const cached = await this.store.get(mediaType, mediaId);
     const record = cached || {
@@ -638,54 +676,55 @@ class MetadataService {
     for (const media of mediaFiles) {
       this.preloadStatus.current = taskMediaSummary(media);
       try {
-        const cached = await this.store.get(media.mediaType, media.file.id);
-        const staleMusic = isMusicMediaType(this.appConfig, media.mediaType)
-          && musicRecordNeedsIdentityRefresh(cached, media.file, this.musicMetadata.providerName());
-        if (cached && !cached.found && !options.retryMissing && !staleMusic) {
-          cachedCount += 1;
-          continue;
-        }
-
-        if (cached && cached.found && (cached.posterFilename || cached.posterUnavailable) && !staleMusic) {
-          cachedCount += 1;
-          continue;
-        }
-
-        if (cached && cached.found && !cached.posterFilename && !staleMusic) {
-          const repaired = await this.ensurePosterForRecord(cached);
-          if (repaired.posterFilename) {
-            posterRepairedCount += 1;
-          } else if (repaired.posterUnavailable) {
-            posterUnavailableCount += 1;
-          } else {
+        const paced = await this.work.run("background", [recordKey(media.mediaType, media.file.id)], async () => {
+          const cached = await this.store.get(media.mediaType, media.file.id);
+          const staleMusic = isMusicMediaType(this.appConfig, media.mediaType)
+            && musicRecordNeedsIdentityRefresh(cached, media.file, this.musicMetadata.providerName());
+          if (cached && !cached.found && !options.retryMissing && !staleMusic) {
             cachedCount += 1;
+            return false;
           }
-          await delay(this.config.requestDelayMs);
-          continue;
-        }
 
-        const query = await this.queryForMedia(media.mediaType, media.file);
-        const queryKey = metadataQueryKey(query);
-        const sharedRecord = recordsByQuery.get(queryKey);
-        if (sharedRecord) {
-          await this.store.save(copyRecordForMedia(sharedRecord, media.mediaType, media.file.id, media.file));
-          copiedCount += 1;
-          continue;
-        }
+          if (cached && cached.found && (cached.posterFilename || cached.posterUnavailable) && !staleMusic) {
+            cachedCount += 1;
+            return false;
+          }
 
-        logger.full(`[metadata] preload fetch mediaType=${media.mediaType} id=${media.file.id} query="${query.title}" year=${query.year || "none"}`);
-        const record = await this.fetchRecordForMedia(media.mediaType, media.file, query);
-        consecutiveTransientFailures = 0;
+          if (cached && cached.found && !cached.posterFilename && !staleMusic) {
+            const repaired = await this.repairPosterForRecord(cached);
+            if (repaired.posterFilename) {
+              posterRepairedCount += 1;
+            } else if (repaired.posterUnavailable) {
+              posterUnavailableCount += 1;
+            } else {
+              cachedCount += 1;
+            }
+            return true;
+          }
 
-        await this.store.save(record);
-        recordsByQuery.set(queryKey, record);
-        if (record.found) {
-          fetchedCount += 1;
-        } else {
-          missingCount += 1;
-        }
+          const query = await this.queryForMedia(media.mediaType, media.file);
+          const queryKey = metadataQueryKey(query);
+          const sharedRecord = recordsByQuery.get(queryKey);
+          if (sharedRecord) {
+            await this.store.save(copyRecordForMedia(sharedRecord, media.mediaType, media.file.id, media.file));
+            copiedCount += 1;
+            return false;
+          }
 
-        await delay(this.config.requestDelayMs);
+          logger.full(`[metadata] preload fetch mediaType=${media.mediaType} id=${media.file.id} query="${query.title}" year=${query.year || "none"}`);
+          const record = await this.fetchRecordForMedia(media.mediaType, media.file, query);
+          consecutiveTransientFailures = 0;
+
+          await this.store.save(record);
+          recordsByQuery.set(queryKey, record);
+          if (record.found) {
+            fetchedCount += 1;
+          } else {
+            missingCount += 1;
+          }
+          return true;
+        });
+        if (paced) await delay(this.config.requestDelayMs);
       } catch (err) {
         failedCount += 1;
         logger.error(`[metadata] preload item failed mediaType=${media.mediaType} id=${media.file.id} message="${err.message}"`, err);
@@ -753,18 +792,26 @@ class MetadataService {
     logger.info(`[metadata] missing recheck starting records=${missingMedia.length} limit=${limit}`);
     for (const media of missingMedia) {
       try {
-        checked += 1;
-        const query = await this.queryForMedia(media.mediaType, media.file);
-        logger.full(`[metadata] missing recheck fetch mediaType=${media.mediaType} id=${media.file.id} query="${query.title}" year=${query.year || "none"}`);
-        const updated = await this.fetchRecordForMedia(media.mediaType, media.file, query);
-        await this.store.save(updated);
+        const fetched = await this.work.run("background", [recordKey(media.mediaType, media.file.id)], async () => {
+          const current = await this.store.get(media.mediaType, media.file.id);
+          if (!current || current.found) {
+            skipped += 1;
+            return false;
+          }
+          checked += 1;
+          const query = await this.queryForMedia(media.mediaType, media.file);
+          logger.full(`[metadata] missing recheck fetch mediaType=${media.mediaType} id=${media.file.id} query="${query.title}" year=${query.year || "none"}`);
+          const updated = await this.fetchRecordForMedia(media.mediaType, media.file, query);
+          await this.store.save(updated);
 
-        if (updated.found) {
-          matched += 1;
-        } else {
-          stillMissing += 1;
-        }
-        await delay(this.config.requestDelayMs);
+          if (updated.found) {
+            matched += 1;
+          } else {
+            stillMissing += 1;
+          }
+          return true;
+        });
+        if (fetched) await delay(this.config.requestDelayMs);
       } catch (err) {
         failed += 1;
         logger.error(`[metadata] missing recheck item failed mediaType=${media.mediaType} id=${media.file.id} message="${err.message}"`, err);
@@ -831,6 +878,14 @@ class MetadataService {
       return null;
     }
 
+    return this.work.run("automatic", [recordKey(record.mediaType, record.mediaId)], async () => {
+      const current = await this.store.get(record.mediaType, record.mediaId);
+      if (!current || current.posterFilename !== path.basename(filename)) return null;
+      return this.restorePosterFile(current, filename, filePath);
+    });
+  }
+
+  async restorePosterFile(record, filename, filePath) {
     logger.full(`[metadata] poster cache miss filename="${path.basename(filename)}" provider=${record.provider} mediaType=${record.mediaType} id=${record.mediaId}`);
     if (isStoredMusicRecord(record)) {
       if (!isCurrentMusicRecord(record, this.musicMetadata.providerName())) return null;
@@ -857,7 +912,7 @@ class MetadataService {
       return this.thumbnailInFlight.get(key);
     }
 
-    const task = this.resolveThumbnailForMedia(mediaType, mediaFile)
+    const task = this.work.run("automatic", [key], () => this.resolveThumbnailForMedia(mediaType, mediaFile))
       .finally(() => {
         this.thumbnailInFlight.delete(key);
       });
@@ -927,24 +982,15 @@ class MetadataService {
 
     const refs = uniqueText([
       mediaFile.showId,
-      mediaFile.id,
-      ...showEpisodes.map((episode) => episode && episode.id)
+      ...showEpisodes.map((episode) => episode && episode.id),
+      mediaFile.id
     ]).map((id) => ({ mediaType, id }));
     const records = await this.store.getMany(refs);
     const recordsById = new Map(records.map((entry) => [entry.mediaId, entry]));
-    const orderedRecords = uniqueText([
-      mediaFile.showId,
-      ...showEpisodes.map((episode) => episode && episode.id),
-      mediaFile.id
-    ]).map((id) => recordsById.get(id)).filter(Boolean);
-    const showRecord = recordsById.get(mediaFile.showId);
-    const episodeRecord = recordsById.get(mediaFile.id);
-    let record = showRecord && showRecord.posterFilename
-      ? showRecord
-      : orderedRecords.find((entry) => entry.found && entry.posterFilename)
-        || showRecord && showRecord.found && showRecord
-        || episodeRecord && episodeRecord.found && episodeRecord
-        || orderedRecords.find((entry) => entry.found);
+    let { record } = selectParentShowPosterRecord(
+      refs.map(({ id }) => recordsById.get(id)).filter((entry) => entry && entry.providerId),
+      mediaFile.showId
+    );
     if (!record && metadataUnavailableReason(this.config) === null) {
       await this.getForMedia(mediaType, mediaFile);
       record = await this.store.get(mediaType, mediaFile.id);
@@ -960,6 +1006,15 @@ class MetadataService {
     if (!record.providerId) {
       return { available: false, reason: "Matched show metadata is unavailable." };
     }
+
+    const resolved = await this.seasonPosterMetadataRecord(record, records);
+    if (!resolved) {
+      return {
+        ...await this.resolveShowPoster(record),
+        reason: "The matched show could not be resolved by the configured metadata service."
+      };
+    }
+    record = resolved;
 
     const key = `${record.providerId}:${season}`;
     const filename = seasonPosterFilenameFor(record.providerId, season, this.config.posterSize);
@@ -987,7 +1042,30 @@ class MetadataService {
     return task;
   }
 
+  async seasonPosterMetadataRecord(record, records) {
+    if (!this.customMetadata.active()) return record;
+
+    const identity = canonicalMetadataId("show", record.provider, record.providerId);
+    if (!identity || identity === record.providerId) return record;
+
+    const matched = records.find((entry) => entry.found && entry.providerId === identity);
+    if (matched) return matched;
+
+    try {
+      const candidates = await this.searchTmdbCandidates({ kind: "tv", title: record.title, year: record.releaseYear });
+      const candidate = candidates.find(({ result }) => String(result.id) === identity);
+      return candidate ? { ...record, providerId: String(candidate.result.id) } : null;
+    } catch (err) {
+      logger.full(`[metadata] season poster identity lookup failed id=${record.mediaId} message="${err.message}"`);
+      return null;
+    }
+  }
+
   async refreshSeasonPostersForShow(mediaType, show) {
+    return this.work.run("manual", [], () => this.updateSeasonPostersForShow(mediaType, show));
+  }
+
+  async updateSeasonPostersForShow(mediaType, show) {
     const seasons = show && show.seasons || [];
     const showEpisodes = seasons.flatMap((season) => season.episodes || []);
     const results = [];
@@ -1018,6 +1096,7 @@ class MetadataService {
 
   async resolveSeasonPoster(record, season, filename) {
     const key = `${record.providerId}:${season}`;
+    let reason = "Season-specific artwork is unavailable.";
     if (!this.seasonPosterUnavailable.has(key) && metadataUnavailableReason(this.config) === null) {
       try {
         const params = new URLSearchParams({ language: this.config.language });
@@ -1033,12 +1112,12 @@ class MetadataService {
         }
         this.seasonPosterUnavailable.add(key);
       } catch (err) {
-        this.seasonPosterUnavailable.add(key);
+        reason = err.message;
         logger.full(`[metadata] season poster lookup failed mediaType=${record.mediaType} id=${record.mediaId} providerId=${record.providerId} season=${season} message="${err.message}"`);
       }
     }
 
-    return this.resolveShowPoster(record);
+    return { ...await this.resolveShowPoster(record), reason };
   }
 
   async resolveThumbnailForMedia(mediaType, mediaFile) {
@@ -1052,7 +1131,7 @@ class MetadataService {
 
     let record = cached;
     if (!record && metadataUnavailableReason(this.config) === null) {
-      await this.getForMedia(mediaType, mediaFile);
+      await this.resolveForMedia(mediaType, mediaFile);
       record = await this.store.get(mediaType, mediaFile.id);
     }
 
@@ -1343,6 +1422,13 @@ class MetadataService {
   }
 
   async ensurePosterForRecord(record) {
+    return this.work.run("automatic", [recordKey(record.mediaType, record.mediaId)], async () => {
+      const current = await this.store.get(record.mediaType, record.mediaId);
+      return current ? this.repairPosterForRecord(current) : record;
+    });
+  }
+
+  async repairPosterForRecord(record) {
     if (!record.found || record.posterFilename) {
       return record;
     }
@@ -2152,6 +2238,7 @@ function toPublicRecord(record, cached) {
     cached,
     provider: record.provider,
     providerId: record.providerId,
+    musicEntityType: source?.musicEntityType || source?.musicIdentity?.entityType || null,
     title: record.title,
     aliases: metadataAliases(record, source),
     releaseYear: record.releaseYear,

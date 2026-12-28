@@ -6,6 +6,7 @@ const { Readable, Transform } = require("stream");
 const { pipeline } = require("stream/promises");
 const packageJson = require("../../package.json");
 const logger = require("../utils/logger");
+const { compareVersions, normalizeVersion } = require("../utils/versions");
 
 const GITHUB_REPOSITORY = "jazzy348/media-baker";
 const GITHUB_API_VERSION = "2022-11-28";
@@ -397,14 +398,6 @@ function dockerMode() {
   return process.env.MEDIA_BAKER_DOCKER === "1";
 }
 
-function normalizeVersion(value) {
-  const match = String(value || "").trim().match(/^v?(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?$/);
-  if (!match) {
-    return null;
-  }
-  return `${Number(match[1])}.${Number(match[2])}.${Number(match[3] || 0)}${match[4] ? `-${match[4]}` : ""}`;
-}
-
 function selectHighestVersion(releases) {
   if (!Array.isArray(releases)) {
     return null;
@@ -412,32 +405,6 @@ function selectHighestVersion(releases) {
   return releases
     .filter((release) => release && !release.draft && normalizeVersion(release.tag_name))
     .sort((left, right) => compareVersions(normalizeVersion(right.tag_name), normalizeVersion(left.tag_name)))[0] || null;
-}
-
-function compareVersions(left, right) {
-  const leftVersion = versionParts(left);
-  const rightVersion = versionParts(right);
-  if (!leftVersion || !rightVersion) {
-    return 0;
-  }
-  for (let index = 0; index < 3; index += 1) {
-    if (leftVersion.numbers[index] !== rightVersion.numbers[index]) {
-      return leftVersion.numbers[index] > rightVersion.numbers[index] ? 1 : -1;
-    }
-  }
-  if (leftVersion.prerelease === rightVersion.prerelease) return 0;
-  if (!leftVersion.prerelease) return 1;
-  if (!rightVersion.prerelease) return -1;
-  return leftVersion.prerelease.localeCompare(rightVersion.prerelease, undefined, { numeric: true });
-}
-
-function versionParts(value) {
-  const normalized = normalizeVersion(value);
-  if (!normalized) {
-    return null;
-  }
-  const [numbers, prerelease = ""] = normalized.split("-", 2);
-  return { numbers: numbers.split(".").map(Number), prerelease };
 }
 
 function httpError(status, message) {

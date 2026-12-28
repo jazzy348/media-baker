@@ -6,6 +6,7 @@ const { resolveMediaFile } = require("../services/mediaResolver");
 const { httpError, isClientAbort } = require("../utils/httpErrors");
 const { createId } = require("../utils/mediaParsers");
 const { normalizeSearchText, searchTokens } = require("../utils/searchText");
+const { canonicalMetadataId } = require("../utils/metadataIdentity");
 const { establishWebStreamAuthCookie } = require("../middleware/auth");
 const { readShared, sharingMiddleware, SHARED_KEY } = require("../services/sharedLibraryReader");
 const logger = require("../utils/logger");
@@ -114,13 +115,15 @@ module.exports = function createCatalogRoutes({ config, mediaIndex, ffmpeg, hls,
       }))).flat();
       const librariesFinishedAt = Date.now();
       if (searchRequestClosed(req, res)) return;
-      const enrichedItems = (await withCachedMetadata(allItems, metadata, authContext(req))).filter(Boolean);
+      const enrichedItems = (await withCachedMetadata(allItems, metadata, authContext(req), { search: true })).filter(Boolean);
       const enrichmentFinishedAt = Date.now();
       if (searchRequestClosed(req, res)) return;
       const sharedItems = librarySharing
         ? await collectShared(librarySharing, req, progress, "/search", { q: query }, "results")
         : [];
-      const rankedItems = fuzzySearch([...enrichedItems, ...sharedItems], query).slice(0, 60);
+      const ranked = fuzzySearch([...enrichedItems, ...sharedItems], query);
+      const rankedItems = (sharedItems.length ? preferLocalSearchResults(ranked, enrichedItems) : ranked)
+        .slice(0, query ? 60 : 30);
       const rankingFinishedAt = Date.now();
       const results = await withPlaybackProgress(rankedItems, progress, mediaIndex, req);
       if (searchRequestClosed(req, res)) return;
@@ -141,6 +144,72 @@ module.exports = function createCatalogRoutes({ config, mediaIndex, ffmpeg, hls,
         query,
         results
       });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get("/sources/:mediaType/:id", async (req, res, next) => {
+    try {
+      const sharedLibraries = librarySharing ? await librarySharing.availableLibraries(req) : [];
+      if (!sharedLibraries.length) return res.json({ sources: [] });
+      const { mediaType, id } = req.params;
+      const peer = sharedLibraries.find(({ library }) => library.key === mediaType);
+      if (!peer && !categoryForMediaType(config, req, mediaType)) throw httpError(404, "Library not found");
+      const context = { config, mediaIndex, metadata, req };
+      const selected = peer
+        ? (await readShared(librarySharing, req, peer, "catalog", `/${peer.library.remoteKey}/${encodeURIComponent(id)}/source-item`, null)).item
+        : await catalogSourceItem(context, mediaType, id);
+      const identity = searchMediaIdentity(selected);
+      if (!identity) return res.json({ sources: [] });
+
+      const [local, ...remote] = await Promise.all([
+        matchingCatalogSources(context, identity),
+        ...sharedLibraries.map(async (entry) => {
+          try {
+            const data = await readShared(librarySharing, req, entry, "catalog", "/source-matches", null, {
+              identity
+            });
+            return { entry, items: data.items };
+          } catch (err) {
+            if (![400, 401, 404, 502, 503].includes(err.status)) throw err;
+            logger.full(`[library-sharing] source lookup failed share=${entry.share.localId} library=${entry.library.key} status=${err.status} message="${err.message}"`);
+            return { entry, items: [] };
+          }
+        })
+      ]);
+
+      const sources = new Map();
+      const addSource = (key, label, items) => {
+        const item = items.find((item) => item.mediaType === mediaType && item.id === id) || items[0];
+        if (!item) return;
+        if (!sources.has(key) || (item.mediaType === mediaType && item.id === id)) {
+          sources.set(key, { label, item });
+        }
+      };
+      addSource("local", "Local", peer ? local : [selected, ...local]);
+      for (const { entry, items } of remote) {
+        const { share, library } = entry;
+        addSource(share.localId, share.name || share.manifest.name, peer?.library.key === library.key ? [selected, ...items] : items);
+      }
+      res.json({ sources: [...sources.values()] });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get("/source-matches", async (req, res, next) => {
+    try {
+      const identity = parseSourceIdentity(req.query.identity);
+      res.json({ items: await matchingCatalogSources({ config, mediaIndex, metadata, req }, identity) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get("/:mediaType/:id/source-item", async (req, res, next) => {
+    try {
+      res.json({ item: await catalogSourceItem({ config, mediaIndex, metadata, req }, req.params.mediaType, req.params.id) });
     } catch (err) {
       next(err);
     }
@@ -1286,7 +1355,7 @@ function homeSeed(value) {
 
 function fuzzySearch(items, query) {
   if (!query) {
-    return randomItems(items, 30);
+    return randomItems(items, items.length);
   }
 
   const tokens = searchTokens(query);
@@ -1295,6 +1364,133 @@ function fuzzySearch(items, query) {
     .filter((entry) => entry.score > 0)
     .sort((a, b) => b.score - a.score || a.item.title.localeCompare(b.item.title))
     .map((entry) => entry.item);
+}
+
+function preferLocalSearchResults(items, localItems) {
+  const local = searchIdentityIndex();
+  const shared = searchIdentityIndex();
+  for (const item of localItems) local.add(item);
+  const rankedLocal = new Set(items.filter((item) => !item.shared));
+  return items.flatMap((item) => {
+    if (!item.shared) return [item];
+    const localMatch = local.find(item);
+    if (localMatch) {
+      if (rankedLocal.has(localMatch)) return [];
+      rankedLocal.add(localMatch);
+      return [localMatch];
+    }
+    if (shared.find(item)) return [];
+    shared.add(item);
+    return [item];
+  });
+}
+
+function searchIdentityIndex() {
+  const matches = new Map();
+  return {
+    add(item) {
+      const identity = searchMediaIdentity(item);
+      if (identity && !matches.has(identity)) matches.set(identity, item);
+    },
+    find(item) {
+      return matches.get(searchMediaIdentity(item));
+    }
+  };
+}
+
+function searchMediaIdentity(item) {
+  if (!item) return null;
+  const metadata = item.searchIdentity || {};
+  const kind = isEpisodeCatalogItem(item) ? "episode" : item.itemType || "movie";
+  if (kind === "artist" && metadata.musicEntityType !== "artist") return null;
+  if (["track", "album"].includes(kind) && metadata.musicEntityType === "artist") return null;
+  const metadataId = canonicalMetadataId(kind, metadata.provider, metadata.providerId);
+  if (!metadataId) return null;
+  if (kind === "episode") {
+    const season = Number(item.season);
+    const episode = Number(item.episode);
+    if (!Number.isInteger(season) || season < 0 || !Number.isInteger(episode) || episode < 0) return null;
+    return JSON.stringify([kind, metadataId, season, episode]);
+  }
+  if (kind === "track") {
+    const disc = Number(item.disc || 1);
+    const track = Number(item.track);
+    if (!Number.isInteger(disc) || disc < 1 || !Number.isInteger(track) || track < 1) return null;
+    return JSON.stringify([kind, metadataId, disc, track]);
+  }
+  return JSON.stringify([kind, metadataId]);
+}
+
+function parseSourceIdentity(value) {
+  try {
+    if (typeof value !== "string" || value.length > 180) throw new Error();
+    const parts = JSON.parse(value);
+    if (!Array.isArray(parts) || !["movie", "episode", "track"].includes(parts[0])
+      || typeof parts[1] !== "string" || !/^[0-9a-f]{64}$/.test(parts[1])) throw new Error();
+    const expectedLength = parts[0] === "movie" ? 2 : 4;
+    const minimumNumber = parts[0] === "track" ? 1 : 0;
+    if (parts.length !== expectedLength || parts.slice(2).some((number) => !Number.isInteger(number) || number < minimumNumber)) throw new Error();
+    return JSON.stringify(parts);
+  } catch {
+    throw httpError(400, "Invalid media identity");
+  }
+}
+
+async function catalogSourceItem({ config, mediaIndex, metadata, req }, mediaType, id) {
+  const category = categoryForMediaType(config, req, mediaType);
+  if (!category) throw httpError(404, "Library not found");
+  const files = await mediaIndex.getMediaFiles([{ mediaType, mediaId: id }]);
+  const file = files.get(`${mediaType}:${id}`);
+  if (!file) throw httpError(404, "Item not found");
+  const card = sourceCard(category, file);
+  let [item] = await withCachedMetadata([card], metadata, authContext(req), { search: true });
+  if (item && !searchMediaIdentity(item) && metadata?.getForMedia && !category.noMetadata && category.kind !== "image") {
+    await metadata.getForMedia(mediaType, file);
+    [item] = await withCachedMetadata([card], metadata, authContext(req), { search: true });
+  }
+  if (!item) throw httpError(404, "Item not found");
+  return item;
+}
+
+function sourceCard(category, file) {
+  return {
+    ...itemFromMediaFile(category.key, file),
+    category: category.title,
+    localThumbnail: category.localThumbnails,
+    filePath: file.filePath,
+    ...(category.kind === "image" && { itemType: "image" })
+  };
+}
+
+async function matchingCatalogSources({ config, mediaIndex, metadata, req }, identity) {
+  const [kind, metadataId, first, second] = JSON.parse(identity);
+  const categories = categoriesForRequest(config, req).filter((category) => kind === "movie"
+    ? ["movie", "episode"].includes(category.kind) : category.kind === kind);
+  if (!categories.length || !metadata?.cachedMetadataIdentityRefs) return [];
+  const categoriesByKey = new Map(categories.map((category) => [category.key, category]));
+  const refs = await metadata.cachedMetadataIdentityRefs(kind, metadataId, [...categoriesByKey.keys()]);
+  const files = await mediaIndex.getMediaFiles(refs);
+  if (kind === "episode") {
+    // A matched show can identify its indexed episodes even before their individual metadata is cached.
+    await Promise.all(refs.filter((ref) => !files.has(`${ref.mediaType}:${ref.mediaId}`)).map(async (ref) => {
+      const season = await mediaIndex.getSeason(ref.mediaId, first, ref.mediaType);
+      for (const episode of season?.episodes || []) {
+        if (Number(episode.episode) === second) files.set(`${ref.mediaType}:${episode.id}`, episode);
+      }
+    }));
+  }
+  const candidates = [...files].flatMap(([key, file]) => {
+    const category = categoriesByKey.get(key.split(":")[0]);
+    if (!category) return [];
+    const card = sourceCard(category, file);
+    const rawKind = isEpisodeCatalogItem(card) ? "episode" : card.itemType || "movie";
+    if (rawKind !== kind) return [];
+    if (kind === "episode" && (Number(card.season) !== first || Number(card.episode) !== second)) return [];
+    if (kind === "track" && (Number(card.disc || 1) !== first || Number(card.track) !== second)) return [];
+    return [card];
+  });
+  const enriched = await withCachedMetadata(candidates, metadata, authContext(req), { search: true });
+  return enriched.filter((item) => searchMediaIdentity(item) === identity);
 }
 
 function searchScore(item, tokens) {
@@ -1400,12 +1596,13 @@ function stringOrNull(value) {
   return text || null;
 }
 
-async function withCachedMetadata(items, metadata, authContextValue) {
+async function withCachedMetadata(items, metadata, authContextValue, { search = false } = {}) {
   if (!metadata || !metadata.getCachedForMediaItems) {
     return items;
   }
 
-  const metadataItems = items.filter((item) => !item.localThumbnail && !["image", "image-folder", "media-folder", "playlist"].includes(item.itemType));
+  const metadataItems = items.filter((item) => (search || !item.localThumbnail)
+    && !["image", "image-folder", "media-folder", "playlist"].includes(item.itemType));
   const refs = metadataItems.flatMap((item) => uniqueText([
     ...metadataIdsForItem(item),
     item.showId
@@ -1447,8 +1644,11 @@ async function withCachedMetadata(items, metadata, authContextValue) {
       };
     }
     if (item.localThumbnail) {
+      const record = cachedByKey.get(`${item.mediaType}:${item.id}`);
+      const series = isEpisodeCatalogItem(item) && cachedByKey.get(`${item.mediaType}:${item.showId}`);
       return {
         ...item,
+        ...(search && { searchIdentity: catalogSearchMetadata(record?.providerId ? record : series) }),
         thumbnailUrl: thumbnailUrlForItem(item, auth)
       };
     }
@@ -1482,9 +1682,13 @@ async function withCachedMetadata(items, metadata, authContextValue) {
       .filter((record) => record && record.available);
     const cached = cachedRecords[0];
     const posterRecord = cachedRecords.find((record) => record.posterFilename);
+    const searchRecord = item.itemType === "artist"
+      ? cachedRecords.find((record) => record.musicEntityType === "artist")
+      : cached?.providerId ? cached : episodeItem ? seriesSearchRecord : cached;
     if (!cached || !cached.available) {
       return {
         ...item,
+        ...(search && { searchIdentity: catalogSearchMetadata(searchRecord) }),
         posterUrl: seriesPosterUrl || item.posterUrl,
         thumbnailUrl,
         seasonPosterUrl
@@ -1495,6 +1699,7 @@ async function withCachedMetadata(items, metadata, authContextValue) {
     return {
       ...item,
       title,
+      ...(search && { searchIdentity: catalogSearchMetadata(searchRecord) }),
       metadataTitle: item.itemType === "artist" ? item.title : cached.title || null,
       metadataAliases: item.itemType === "artist" ? [] : cached.aliases || [],
       posterUrl: seriesPosterUrl || (posterRecord ? metadata.posterUrl(posterRecord.posterFilename, auth.token, auth.paramName) : item.posterUrl),
@@ -1511,6 +1716,14 @@ async function withCachedMetadata(items, metadata, authContextValue) {
       ]).join(" ")
     };
   });
+}
+
+function catalogSearchMetadata(record) {
+  return record?.available && record.providerId ? {
+    provider: record.provider,
+    providerId: record.providerId,
+    musicEntityType: record.musicEntityType || null
+  } : null;
 }
 
 async function withCatalogState(items, metadata, progress, mediaIndex, req) {

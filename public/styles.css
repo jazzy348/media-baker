@@ -763,6 +763,47 @@ body.live-tv-page .live-tv-filter {
   border-color: rgba(var(--accent-rgb), 0.72);
 }
 
+.guide-programme.recording-scheduled,
+.guide-programme.recording-recording {
+  border-color: #ff4f67;
+}
+
+.guide-programme .guide-recording-label {
+  color: #ff8595;
+}
+
+.choice-modal.iptv-programme-modal,
+.choice-modal.iptv-recordings-modal {
+  width: min(680px, 100%);
+  max-height: min(85vh, calc(100vh - 48px));
+  overflow-y: auto;
+}
+
+.iptv-recordings-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.iptv-recordings-list {
+  display: grid;
+  gap: 10px;
+}
+
+.iptv-recording-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.iptv-recording-row p {
+  margin: 5px 0 0;
+}
+
 .guide-programme strong,
 .guide-programme span {
   overflow: hidden;

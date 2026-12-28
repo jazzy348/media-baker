@@ -3,6 +3,7 @@ const path = require("path");
 const mysql = require("mysql2/promise");
 const logger = require("../utils/logger");
 const { normalizeSearchText, searchTokens } = require("../utils/searchText");
+const { metadataNamespace, metadataIdPrefix, canonicalMetadataId } = require("../utils/metadataIdentity");
 
 class MetadataStore {
   constructor(config) {
@@ -111,6 +112,33 @@ class MetadataStore {
       })
       .slice(0, safeLimit)
       .map((record) => ({ mediaType: record.mediaType, id: record.mediaId }));
+  }
+
+  async metadataIdentityRefs(kind, metadataId, mediaTypes) {
+    const types = [...new Set(mediaTypes || [])];
+    const namespace = metadataNamespace(kind);
+    if (!namespace || !/^[0-9a-f]{64}$/.test(metadataId || "") || !types.length) return [];
+    await this.init();
+
+    if (this.config.mysql.enabled) {
+      const placeholders = types.map(() => "?").join(", ");
+      const providers = namespace.providers.map(() => "?").join(", ");
+      const [rows] = await this.pool.execute(
+        `SELECT media_type, media_id
+         FROM media_metadata
+         WHERE found = 1 AND media_type IN (${placeholders})
+           AND provider IN (${providers})
+           AND (provider_id = ? OR (provider = ? AND provider_id REGEXP '^[0-9]+$'
+             AND SHA2(CONCAT(?, provider_id), 256) = ?))`,
+        [...types, ...namespace.providers, metadataId, namespace.directProvider, metadataIdPrefix(namespace), metadataId]
+      );
+      return rows.map((row) => ({ mediaType: row.media_type, mediaId: row.media_id }));
+    }
+
+    const records = Object.values(await this.readJson());
+    return records.filter((record) => record.found && types.includes(record.mediaType)
+      && canonicalMetadataId(kind, record.provider, record.providerId) === metadataId)
+      .map(({ mediaType, mediaId }) => ({ mediaType, mediaId }));
   }
 
   async getByPosterFilename(filename) {

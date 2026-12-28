@@ -7,9 +7,20 @@ const { getMediaPlaybackOptions } = require("../services/mediaOptions");
 const { STREAM_PATH } = require("../services/librarySharingService");
 const logger = require("../utils/logger");
 
-module.exports = function createStreamRoutes({ mediaIndex, hls, images, ffmpeg, subtitles, playbackTokens, progress, skipDetection }, options = {}) {
+module.exports = function createStreamRoutes({ mediaIndex, hls, images, ffmpeg, subtitles, playbackTokens, progress, skipDetection, sharedPlayback }, options = {}) {
   const router = express.Router();
   const streamSurface = ["web", "watch", "share"].includes(options.surface) ? options.surface : "copy";
+
+  if (streamSurface === "share") {
+    router.post("/activity", (req, res, next) => {
+      try {
+        sharedPlayback.recordClientActivity(req.playbackTokenPayload, req.query.shareSession, req.body);
+        res.sendStatus(204);
+      } catch (err) {
+        next(err);
+      }
+    });
+  }
 
   router.get("/:mediaType/:id/image", async (req, res, next) => {
     try {
@@ -46,6 +57,8 @@ module.exports = function createStreamRoutes({ mediaIndex, hls, images, ffmpeg, 
       if (!filePath) {
         return next(httpError(400, "Invalid HLS path"));
       }
+      const sharedSession = streamSurface === "share"
+        ? sharedPlayback.beginRequest(req.playbackTokenPayload, res) : null;
 
       if (path.extname(req.params.filename).toLowerCase() === ".m3u8") {
         const playlist = await hls.getPlaylist(req.params.cacheKey);
@@ -105,6 +118,11 @@ module.exports = function createStreamRoutes({ mediaIndex, hls, images, ffmpeg, 
           return;
         }
 
+        if (sharedSession) {
+          hls.segmentProgress(req.params.cacheKey, req.params.filename)
+            .then((segmentProgress) => sharedPlayback.recordSegment(sharedSession, segmentProgress))
+            .catch((err) => logger.error(`[library-sharing] stream activity failed message="${err.message}"`, err));
+        }
         const progressLibrary = mediaIndex.libraryForKey(req.playbackTokenPayload.mediaType);
         if (progress
           && streamSurface === "copy"
@@ -139,6 +157,7 @@ module.exports = function createStreamRoutes({ mediaIndex, hls, images, ffmpeg, 
         || streamSurface === "copy") {
         return next(httpError(401, "Unauthorized"));
       }
+      if (streamSurface === "share") sharedPlayback.beginRequest(req.playbackTokenPayload, res);
       const mediaFile = await resolveMediaFile(mediaIndex, req.params.mediaType, req.params.id);
       const stream = await hls.prepareAudioRendition(mediaFile, {
         mediaType: req.params.mediaType,
@@ -174,6 +193,7 @@ module.exports = function createStreamRoutes({ mediaIndex, hls, images, ffmpeg, 
         || streamSurface === "copy") {
         return next(httpError(401, "Unauthorized"));
       }
+      if (streamSurface === "share") sharedPlayback.beginRequest(req.playbackTokenPayload, res);
       const mediaFile = await resolveMediaFile(mediaIndex, req.params.mediaType, req.params.id);
       const rendition = await hls.prepareSubtitleRendition(mediaFile, req.query.track);
       const subtitleUrl = mediaRenditionUrl(req, streamSurface, "subtitles.vtt", {
@@ -204,6 +224,7 @@ module.exports = function createStreamRoutes({ mediaIndex, hls, images, ffmpeg, 
         || streamSurface === "copy") {
         return next(httpError(401, "Unauthorized"));
       }
+      if (streamSurface === "share") sharedPlayback.beginRequest(req.playbackTokenPayload, res);
       const mediaFile = await resolveMediaFile(mediaIndex, req.params.mediaType, req.params.id);
       const rendition = await hls.prepareSubtitleRendition(mediaFile, req.query.track);
       res.type("text/vtt");
@@ -225,6 +246,14 @@ module.exports = function createStreamRoutes({ mediaIndex, hls, images, ffmpeg, 
       logger.info(`[stream] request mediaType=${req.params.mediaType} id=${req.params.id} audio=${req.query.audio || "default"} subtitle=${req.query.subtitle || "auto"} audioChannels=${req.query.audioChannels || req.query.audioMode || req.query.channelMode || "preserve"} quality=${req.query.quality || "original"} url="${safeRequestUrl(req)}"`);
       const mediaFile = await resolveMediaFile(mediaIndex, req.params.mediaType, req.params.id);
       logger.info(`[stream] resolved file id=${req.params.id} title="${mediaFile.title || mediaFile.showName || mediaFile.filename}" file="${mediaFile.filePath}"`);
+      if (streamSurface === "share") {
+        if (res.destroyed) return;
+        if (req.method === "HEAD") return res.type(contentTypeFor("master.m3u8")).end();
+        const payload = req.playbackTokenPayload;
+        const session = sharedPlayback.beginMaster(payload, req.query.shareSession, res);
+        req.playbackToken = playbackTokens.createShareSessionToken(payload.shareId, payload.mediaType, payload.mediaId, session.streamId, payload.exp);
+        req.playbackTokenPayload = { ...payload, streamId: session.streamId };
+      }
       const library = mediaIndex.libraryForKey(req.params.mediaType);
       const playbackOptions = streamSurface === "copy" ? null : await getMediaPlaybackOptions(mediaFile, ffmpeg, {
         library,
@@ -375,7 +404,7 @@ function contentTypeFor(filename) {
 
 function createHlsToken(playbackTokens, surface, cacheKey, payload, mediaType, mediaId, completionStartSeconds = null) {
   if (surface === "share") {
-    return playbackTokens.createShareHlsToken(payload.shareId, cacheKey, mediaType, mediaId);
+    return playbackTokens.createShareHlsToken(payload.shareId, cacheKey, mediaType, mediaId, payload.streamId, payload.exp);
   }
   if (surface === "web") {
     return playbackTokens.createWebHlsToken(cacheKey, mediaType, mediaId, payload.userId || "global");

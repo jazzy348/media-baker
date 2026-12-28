@@ -212,6 +212,17 @@ class IptvService {
     };
   }
 
+  channelForRecording(channelId) {
+    return this.config.enabled ? this.channelsById.get(channelId) : null;
+  }
+
+  programmeForRecording(channelId, startMs) {
+    const channel = this.channelForRecording(channelId);
+    const programme = channel && (this.programmesByChannel.get(channel.guideChannelId) || [])
+      .find((entry) => entry.startMs === startMs);
+    return programme ? publicProgramme(programme) : null;
+  }
+
   matchingData() {
     const mappings = this.config.channelMappings || {};
     const deinterlaceModes = this.config.channelDeinterlaceModes || {};
