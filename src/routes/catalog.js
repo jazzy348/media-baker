@@ -748,6 +748,7 @@ module.exports = function createCatalogRoutes({ config, mediaIndex, ffmpeg, hls,
         : null;
       const result = await subtitles.search(req.params.mediaType, mediaFile, {
         language: req.query.language,
+        title: stringOrNull(req.query.title),
         metadata: cachedMetadata
       });
       res.json(result);
@@ -1699,6 +1700,7 @@ async function withCachedMetadata(items, metadata, authContextValue, { search = 
     return {
       ...item,
       title,
+      subtitle: !item.showId && !item.itemType && cached.releaseYear ? String(cached.releaseYear) : item.subtitle,
       ...(search && { searchIdentity: catalogSearchMetadata(searchRecord) }),
       metadataTitle: item.itemType === "artist" ? item.title : cached.title || null,
       metadataAliases: item.itemType === "artist" ? [] : cached.aliases || [],

@@ -611,6 +611,9 @@ function progressCard(mediaIndex, metadata, authToken, authParamName, record, me
   return {
     ...item,
     title,
+    subtitle: !preservePlayableTitle && cached && cached.available && cached.releaseYear
+      ? String(cached.releaseYear)
+      : item.subtitle,
     metadataTitle: cached && cached.available ? cached.title : null,
     metadataAliases: cached && cached.available ? cached.aliases || [] : [],
     posterUrl: seriesPosterUrl || (cached && cached.posterFilename ? metadata.posterUrl(cached.posterFilename, authToken, authParamName) : item.posterUrl),

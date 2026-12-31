@@ -130,6 +130,14 @@ function normalizeEpisodeMatch(match, pattern) {
 
 function parseMovieFolder(folderName) {
   const normalized = normalizeSeparators(folderName);
+  const wrappedYear = normalized.match(/^(.+?)\s*(?:\(((?:19|20)\d{2})\)|\[((?:19|20)\d{2})\])/);
+  if (wrappedYear) {
+    return {
+      title: cleanReleaseName(wrappedYear[1]),
+      year: Number.parseInt(wrappedYear[2] || wrappedYear[3], 10)
+    };
+  }
+
   const leadingYear = normalized.match(/^(?:\(((?:19|20)\d{2})\)|\[((?:19|20)\d{2})\]|((?:19|20)\d{2}))(?:\s*[-:]\s*|\s+)(.+)$/);
   if (leadingYear) {
     const year = leadingYear[1] || leadingYear[2] || leadingYear[3];

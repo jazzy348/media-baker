@@ -287,6 +287,10 @@
           <select id="subtitleSelect"></select>
         </label>
         <div id="subtitleSearchPanel" class="subtitle-search hidden">
+          <label>
+            Search title (optional)
+            <input id="subtitleTitleInput" type="text" placeholder="Use media title" autocomplete="off">
+          </label>
           <div class="subtitle-search-row">
             <label>
               Search language
@@ -294,10 +298,10 @@
             </label>
             <button id="searchSubtitles" class="secondary-button" type="button">Find subtitles</button>
           </div>
-          <label id="subtitleCandidatesLabel" class="hidden">
-            Matches
-            <select id="subtitleCandidatesSelect"></select>
-          </label>
+          <div id="subtitleCandidatesLabel" class="hidden">
+            <div>Matches</div>
+            <div id="subtitleCandidatesList" class="subtitle-candidates" role="group" aria-label="Subtitle matches"></div>
+          </div>
           <div id="subtitleSyncControls" class="subtitle-search-row hidden">
             <button id="addSubtitle" class="secondary-button" type="button">Add selected</button>
           </div>
@@ -520,6 +524,7 @@
         <p id="watchTogetherJoinPrompt">Choose a temporary name for this room.</p>
         <input id="watchTogetherGuestName" type="text" maxlength="32" autocomplete="nickname" placeholder="Your name" required>
         <button class="primary-button" type="submit">Join</button>
+        <button id="watchTogetherLogin" class="secondary-button" type="button">Login to Media Baker</button>
         <p id="watchTogetherJoinStatus" class="error"></p>
       </form>
     </div>
@@ -1490,6 +1495,7 @@
         <input id="usernameInput" type="text" autocomplete="username" placeholder="Username" required>
         <input id="secretInput" type="password" autocomplete="current-password" placeholder="Password" required>
         <button class="primary-button" type="submit">Unlock</button>
+        <button id="watchTogetherBackToGuest" class="secondary-button hidden" type="button">Join as a guest</button>
         <p id="loginError" class="error"></p>
       </form>
     </div>

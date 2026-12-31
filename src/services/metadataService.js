@@ -1660,7 +1660,9 @@ function metadataQuery(config, mediaType, mediaFile) {
     };
   }
   if (kindForMediaType(config, mediaType) === "movie") {
-    const parsed = splitTitleYear(mediaFile.title || mediaFile.folder || mediaFile.filename);
+    const parsed = mediaFile.title && mediaFile.year
+      ? { title: mediaFile.title, year: mediaFile.year }
+      : splitTitleYear(mediaFile.title || mediaFile.folder || mediaFile.filename);
     return {
       kind: "movie",
       title: cleanMovieMetadataTitle(parsed.title),
@@ -1883,7 +1885,7 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function splitTitleYear(value) {
+function splitTitleYear(value, allowBareYear = true) {
   const text = String(value || "").trim();
   const wrappedMatch = text.match(/^(.*)\s+(?:\((\d{4})\)|\[(\d{4})\])$/);
   if (wrappedMatch) {
@@ -1899,7 +1901,7 @@ function splitTitleYear(value) {
   const bareTitle = bareMatch ? bareMatch[1].trim() : "";
   const plausibleBareYear = bareYear >= 1878 && bareYear <= new Date().getFullYear() + 1;
   const titleTreatsYearAsName = /(?:\b(?:of|in)|:)$/i.test(bareTitle);
-  const useBareYear = Boolean(bareTitle && plausibleBareYear && !titleTreatsYearAsName);
+  const useBareYear = Boolean(allowBareYear && bareTitle && plausibleBareYear && !titleTreatsYearAsName);
 
   return {
     title: useBareYear ? bareTitle : text,
@@ -1982,7 +1984,9 @@ function resultYear(result, kind) {
 function normalizeManualMetadataQuery(defaultQuery, input = {}) {
   const rawTitle = String(input.title || "").trim();
   const rawYear = input.year === null || input.year === undefined ? "" : String(input.year).trim();
-  const split = rawTitle ? splitTitleYear(rawTitle) : { title: defaultQuery.title, year: defaultQuery.year };
+  const split = rawTitle
+    ? splitTitleYear(rawTitle, !(defaultQuery.kind === "movie" && rawYear))
+    : { title: defaultQuery.title, year: defaultQuery.year };
   const parsedYear = rawYear ? Number.parseInt(rawYear, 10) : split.year;
 
   return {

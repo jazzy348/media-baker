@@ -3,7 +3,7 @@ const { execFile } = require("child_process");
 const fs = require("fs/promises");
 const path = require("path");
 const util = require("util");
-const { createId } = require("../utils/mediaParsers");
+const { createId, parseEpisodeFile } = require("../utils/mediaParsers");
 const logger = require("../utils/logger");
 
 const SUBDL_API_URL = "https://api.subdl.com/api/v1/subtitles";
@@ -42,8 +42,9 @@ class SubtitleService {
     }
 
     const language = normalizeSubtitleLanguage(options.language || this.config.defaultLanguage);
-    const plans = subdlSearchPlans(this.config.subdlApiKey, mediaType, mediaFile, language, options.metadata);
+    const plans = subdlSearchPlans(this.config.subdlApiKey, mediaFile, language, options.metadata, options.title);
     const resultSets = [];
+    const errors = [];
 
     for (const plan of plans) {
       logger.full(`[subtitles] SubDL search strategy=${plan.strategy} mediaType=${mediaType} id=${mediaFile.id} query="${subdlQueryLog(plan.params)}"`);
@@ -54,6 +55,7 @@ class SubtitleService {
         resultSets.push({ plan, results });
       } catch (err) {
         logger.full(`[subtitles] SubDL search failed strategy=${plan.strategy} message="${err.message}"`);
+        errors.push(err.message);
       }
     }
 
@@ -64,6 +66,7 @@ class SubtitleService {
       provider: "subdl",
       language,
       query: plans.map((plan) => subdlQueryLog(plan.params)),
+      reason: !resultSets.length && errors.length ? errors[0] : null,
       candidates
     };
   }
@@ -81,7 +84,7 @@ class SubtitleService {
       throw new Error("Invalid subtitle candidate.");
     }
 
-    const subtitle = await this.downloadSubtitle(candidate.downloadUrl);
+    const subtitle = await this.downloadSubtitle(candidate, mediaFile);
     const filename = cachedSubtitleFilename(mediaType, mediaFile.id, candidate, subtitle.extension);
     const filePath = path.join(this.config.cachePath, filename);
     const syncResult = await this.writeSyncedSubtitle(mediaFile, filePath, subtitle);
@@ -213,7 +216,8 @@ class SubtitleService {
     return result;
   }
 
-  async downloadSubtitle(downloadUrl) {
+  async downloadSubtitle(candidate, mediaFile) {
+    const { downloadUrl } = candidate;
     const response = await fetch(downloadUrl, {
       headers: {
         "User-Agent": this.config.userAgent
@@ -225,12 +229,12 @@ class SubtitleService {
 
     const buffer = Buffer.from(await response.arrayBuffer());
     if (isZipBuffer(buffer) || /\.zip(?:$|\?)/i.test(downloadUrl)) {
-      return subtitleFromZip(buffer);
+      return subtitleFromZip(buffer, mediaFile, candidate);
     }
 
-    const extension = subtitleExtension(downloadUrl);
+    const extension = subtitleExtension(candidate.fileName || downloadUrl);
     return {
-      fileName: path.basename(new URL(downloadUrl).pathname) || `subtitle${extension}`,
+      fileName: candidate.fileName || path.basename(new URL(downloadUrl).pathname) || `subtitle${extension}`,
       extension,
       text: buffer.toString("utf8")
     };
@@ -302,14 +306,15 @@ async function toolOutput(binaryPath, args) {
   return stdout;
 }
 
-function subdlSearchPlans(apiKey, mediaType, mediaFile, language, metadata) {
+function subdlSearchPlans(apiKey, mediaFile, language, metadata, titleOverride) {
   const tv = Boolean(mediaFile.showName);
   const base = {
     api_key: apiKey,
     type: tv ? "tv" : "movie",
     season_number: tv ? mediaFile.season : null,
     episode_number: tv ? mediaFile.episode : null,
-    languages: language,
+    languages: language.toUpperCase(),
+    unpack: tv ? 1 : null,
     subs_per_page: 30
   };
   const plans = [];
@@ -323,6 +328,11 @@ function subdlSearchPlans(apiKey, mediaType, mediaFile, language, metadata) {
       plans.push({ strategy, params: cleaned, signature });
     }
   };
+
+  if (titleOverride) {
+    addPlan("manual-title", { film_name: titleOverride });
+    return plans;
+  }
 
   if (metadata && metadata.provider === "tmdb" && metadata.providerId) {
     addPlan("tmdb-id", { tmdb_id: metadata.providerId });
@@ -339,7 +349,7 @@ function subdlSearchPlans(apiKey, mediaType, mediaFile, language, metadata) {
   }
 
   const cleanedFilename = cleanReleaseTitle(mediaFile.filename);
-  if (cleanedFilename) {
+  if (cleanedFilename && !tv) {
     addPlan("clean-filename-title", {
       film_name: cleanedFilename,
       year: tv ? null : mediaFile.year || titleYear(mediaFile.filename)
@@ -371,12 +381,37 @@ function candidatesFromResultSets(resultSets, mediaFile) {
     }
   }
 
-  return candidates.slice(0, 25);
+  const rank = (candidate) => {
+    if (candidate.seasonPack) return 2;
+    if (mediaFile.showName && candidate.episode !== mediaFile.episode) return 1;
+    return 0;
+  };
+  return candidates.sort((a, b) => rank(a) - rank(b)).slice(0, 25);
 }
 
 function candidatesFromResults(results, mediaFile, matchType) {
   const subtitles = Array.isArray(results.subtitles) ? results.subtitles : [];
   return subtitles
+    .flatMap((entry) => {
+      if (!mediaFile.showName || !Array.isArray(entry.unpack_files) || !entry.unpack_files.length) {
+        return [entry];
+      }
+
+      return entry.unpack_files.filter((file) =>
+        file.url && numberOrNull(file.episode) === mediaFile.episode
+        && numberOrNull(file.season) === mediaFile.season
+      ).map((file) => ({
+        ...entry,
+        ...file,
+        sd_id: file.file_n_id,
+        download_link: file.url,
+        lang: file.language,
+        episode_from: file.episode,
+        episode_end: file.episode,
+        full_season: false,
+        unpacked: true
+      }));
+    })
     .filter((entry) => subtitleMatchesEpisode(entry, mediaFile))
     .map((entry) => {
       const downloadUrl = absoluteSubdlDownloadUrl(entry.download_link || entry.url);
@@ -385,17 +420,19 @@ function candidatesFromResults(results, mediaFile, matchType) {
         fileName: entry.name || entry.release_name || path.basename(downloadUrl || ""),
         downloadUrl,
         language: normalizeProviderLanguage(entry.lang || entry.language),
-        release: entry.release_name || entry.name,
+        release: entry.unpacked ? entry.name : entry.release_name || entry.name,
         matchType,
-        hearingImpaired: valueIsTrue(entry.hi || entry.hearing_impaired),
+        hearingImpaired: valueIsTrue(entry.hi ?? entry.hearing_impaired),
         foreignPartsOnly: false,
         aiTranslated: false,
         machineTranslated: false,
         ratings: Number.parseFloat(entry.rating || 0) || 0,
         downloadCount: Number.parseInt(entry.download_count || entry.downloads || 0, 10) || 0,
         author: entry.author || entry.uploader || null,
-        season: entry.season || null,
-        episode: entry.episode || null
+        season: numberOrNull(entry.season),
+        episode: numberOrNull(entry.episode),
+        seasonPack: isEpisodePack(entry),
+        unpacked: Boolean(entry.unpacked)
       };
       return {
         id: encodeCandidateId(candidate),
@@ -403,8 +440,7 @@ function candidatesFromResults(results, mediaFile, matchType) {
         label: candidateLabel(candidate)
       };
     })
-    .filter((candidate) => candidate.downloadUrl)
-    .slice(0, 25);
+    .filter((candidate) => candidate.downloadUrl);
 }
 
 function subtitleMatchesEpisode(entry, mediaFile) {
@@ -413,22 +449,24 @@ function subtitleMatchesEpisode(entry, mediaFile) {
   }
 
   const season = numberOrNull(entry.season);
-  if (season && mediaFile.season && season !== mediaFile.season) {
-    return false;
-  }
-
-  const episode = numberOrNull(entry.episode);
-  if (episode && mediaFile.episode && episode !== mediaFile.episode) {
+  if (season !== null && mediaFile.season != null && season !== mediaFile.season) {
     return false;
   }
 
   const episodeFrom = numberOrNull(entry.episode_from);
   const episodeEnd = numberOrNull(entry.episode_end);
-  if (episodeFrom && episodeEnd && mediaFile.episode) {
+  if (episodeFrom !== null && episodeEnd !== null && mediaFile.episode != null) {
     return episodeFrom <= mediaFile.episode && mediaFile.episode <= episodeEnd;
   }
 
-  return true;
+  const episode = numberOrNull(entry.episode);
+  return isEpisodePack(entry) || episode === null || mediaFile.episode == null || episode === mediaFile.episode;
+}
+
+function isEpisodePack(entry) {
+  const from = numberOrNull(entry.episode_from);
+  const end = numberOrNull(entry.episode_end);
+  return valueIsTrue(entry.full_season) || (from !== null && end !== null && end > from);
 }
 
 function absoluteSubdlDownloadUrl(value) {
@@ -443,11 +481,27 @@ function absoluteSubdlDownloadUrl(value) {
   return `${SUBDL_DOWNLOAD_HOST}${text.startsWith("/") ? "" : "/"}${text}`;
 }
 
-function subtitleFromZip(buffer) {
+function subtitleFromZip(buffer, mediaFile, candidate) {
   const zip = new AdmZip(buffer);
-  const selected = zip.getEntries()
-    .filter((entry) => !entry.isDirectory && isSubtitleFile(entry.entryName))
-    .sort((a, b) => subtitleRank(a.entryName) - subtitleRank(b.entryName))[0];
+  let entries = zip.getEntries().filter((entry) => !entry.isDirectory && isSubtitleFile(entry.entryName));
+  if (mediaFile.showName) {
+    const matches = entries.filter((entry) => {
+      const parsed = parseEpisodeFile(entry.entryName);
+      return parsed.episode === mediaFile.episode && parsed.season === mediaFile.season;
+    });
+    if (matches.length || candidate.seasonPack || entries.length > 1) {
+      entries = matches;
+    } else if (entries.length === 1) {
+      const parsed = parseEpisodeFile(entries[0].entryName);
+      if (parsed.matchType === "seasonEpisode" && (parsed.season !== mediaFile.season || parsed.episode !== mediaFile.episode)) {
+        entries = [];
+      }
+    }
+    if (!entries.length) {
+      throw new Error(`SubDL ZIP did not contain an identifiable subtitle for S${mediaFile.season}E${mediaFile.episode}.`);
+    }
+  }
+  const selected = entries.sort((a, b) => subtitleRank(a.entryName) - subtitleRank(b.entryName))[0];
 
   if (!selected) {
     throw new Error("SubDL ZIP did not contain a supported subtitle file.");
@@ -496,7 +550,8 @@ function decodeCandidateId(candidateId) {
 
 function candidateLabel(candidate) {
   const flags = [
-    `SubDL ${candidate.matchType || "query"}`,
+    candidate.seasonPack ? "Season pack" : candidate.unpacked ? "Episode from season pack" : null,
+    candidate.season !== null && candidate.episode !== null && !candidate.seasonPack ? `S${String(candidate.season).padStart(2, "0")}E${String(candidate.episode).padStart(2, "0")}` : null,
     candidate.author ? `by ${candidate.author}` : null,
     candidate.hearingImpaired ? "HI" : null
   ].filter(Boolean).join(", ");
@@ -506,10 +561,9 @@ function candidateLabel(candidate) {
 function titleCandidates(mediaFile, metadata) {
   const values = [
     metadata && metadata.title,
+    ...(metadata && metadata.aliases || []),
     mediaFile.showName,
-    mediaFile.title,
-    mediaFile.folder,
-    cleanReleaseTitle(mediaFile.filename)
+    ...(!mediaFile.showName ? [mediaFile.title, mediaFile.folder, cleanReleaseTitle(mediaFile.filename)] : [])
   ];
 
   return [...new Set(values

@@ -656,7 +656,7 @@ function openApiSpec() {
       },
       "/api/catalog/{mediaType}/{id}/subtitles/search": {
         get: operation("Catalog", "Search subtitles", "Searches SubDL for possible subtitle matches.", true, {
-          parameters: [pathParam("mediaType"), pathParam("id"), queryParam("language")]
+          parameters: [pathParam("mediaType"), pathParam("id"), queryParam("language"), queryParam("title")]
         })
       },
       "/api/catalog/{mediaType}/{id}/subtitles/select": {

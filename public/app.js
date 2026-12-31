@@ -191,10 +191,11 @@ const els = {
   audioChannelsSelect: document.getElementById("audioChannelsSelect"),
   subtitleSelect: document.getElementById("subtitleSelect"),
   subtitleSearchPanel: document.getElementById("subtitleSearchPanel"),
+  subtitleTitleInput: document.getElementById("subtitleTitleInput"),
   subtitleLanguageInput: document.getElementById("subtitleLanguageInput"),
   searchSubtitles: document.getElementById("searchSubtitles"),
   subtitleCandidatesLabel: document.getElementById("subtitleCandidatesLabel"),
-  subtitleCandidatesSelect: document.getElementById("subtitleCandidatesSelect"),
+  subtitleCandidatesList: document.getElementById("subtitleCandidatesList"),
   subtitleSyncControls: document.getElementById("subtitleSyncControls"),
   addSubtitle: document.getElementById("addSubtitle"),
   subtitleSearchStatus: document.getElementById("subtitleSearchStatus"),
@@ -294,6 +295,8 @@ const els = {
   watchTogetherJoinForm: document.getElementById("watchTogetherJoinForm"),
   watchTogetherJoinPrompt: document.getElementById("watchTogetherJoinPrompt"),
   watchTogetherGuestName: document.getElementById("watchTogetherGuestName"),
+  watchTogetherLogin: document.getElementById("watchTogetherLogin"),
+  watchTogetherBackToGuest: document.getElementById("watchTogetherBackToGuest"),
   watchTogetherJoinStatus: document.getElementById("watchTogetherJoinStatus"),
   copyQueueSelectedTitle: document.getElementById("copyQueueSelectedTitle"),
   copyQueueName: document.getElementById("copyQueueName"),
@@ -774,6 +777,8 @@ els.loginForm.addEventListener("submit", async (event) => {
     state.setupMode = false;
     localStorage.setItem("streamToken", state.token);
     els.loginOverlay.classList.add("hidden");
+    els.watchTogetherBackToGuest.classList.add("hidden");
+    updateLoginMode();
     updateAdminControls();
     await Promise.all([
       loadLibrarySidebar(true),
@@ -1079,6 +1084,20 @@ window.addEventListener("pointerup", endWatchTogetherPreviewDrag);
 window.addEventListener("pointercancel", endWatchTogetherPreviewDrag);
 window.addEventListener("resize", resetWatchTogetherPreviewPosition);
 els.watchTogetherJoinForm.addEventListener("submit", submitWatchTogetherGuestName);
+els.watchTogetherLogin.addEventListener("click", () => {
+  els.watchTogetherJoinOverlay.classList.add("hidden");
+  els.watchTogetherJoinOverlay.setAttribute("aria-hidden", "true");
+  els.loginError.textContent = "";
+  els.loginPrompt.textContent = "Sign in to join the Watch Together room.";
+  els.watchTogetherBackToGuest.classList.remove("hidden");
+  els.loginOverlay.classList.remove("hidden");
+  els.usernameInput.focus();
+});
+els.watchTogetherBackToGuest.addEventListener("click", () => {
+  els.watchTogetherBackToGuest.classList.add("hidden");
+  updateLoginMode();
+  openWatchTogether(pendingWatchTogetherInvite);
+});
 els.watchTogetherChatForm.addEventListener("submit", sendWatchTogetherChat);
 els.watchTogetherEveryoneControls.addEventListener("change", changeWatchTogetherControls);
 els.watchTogetherEveryoneQueues.addEventListener("change", changeWatchTogetherControls);
@@ -7708,6 +7727,7 @@ async function loadMetadata(item, requestId = detailsRequestId) {
       els.detailsOverview.textContent = metadata.overview;
     }
 
+    applyMovieReleaseYear(metadata);
     if (metadata.title) {
       els.detailsTitle.textContent = metadata.title;
       if (!els.detailsPoster.classList.contains("with-image")) {
@@ -8106,6 +8126,7 @@ function applyMetadataResult(result) {
     return;
   }
 
+  applyMovieReleaseYear(result);
   if (result.posterUrl) {
     applyItemPoster(state.selected, result.posterUrl);
   }
@@ -8127,6 +8148,28 @@ function applyMetadataResult(result) {
     els.detailsPoster.textContent = initials(title);
   }
   setWatchedMarker(els.detailsPoster, isWatchedProgress(state.selected.progress));
+}
+
+function applyMovieReleaseYear(metadata) {
+  const item = state.selected;
+  if (!item || item.showId || item.itemType || !metadata.releaseYear) {
+    return;
+  }
+
+  const subtitle = String(metadata.releaseYear);
+  item.subtitle = subtitle;
+  els.detailsSubtitle.textContent = subtitle;
+  const key = mediaKey(item);
+  for (const row of state.homeData && state.homeData.rows || []) {
+    for (const cardItem of row.items || []) {
+      if (mediaKey(cardItem) === key) {
+        cardItem.subtitle = subtitle;
+      }
+    }
+  }
+  document.querySelectorAll(`.card[data-media-key="${cssEscape(key)}"] .card-subtitle`).forEach((element) => {
+    element.textContent = subtitle;
+  });
 }
 
 function setPosterImage(element, url) {
@@ -8801,8 +8844,9 @@ function normalizePreferenceText(value) {
 function resetSubtitleSearch() {
   els.subtitleSearchPanel.classList.add("hidden");
   els.subtitleLanguageInput.value = "en";
+  els.subtitleTitleInput.value = "";
   els.subtitleCandidatesLabel.classList.add("hidden");
-  els.subtitleCandidatesSelect.innerHTML = "";
+  els.subtitleCandidatesList.replaceChildren();
   els.subtitleSyncControls.classList.add("hidden");
   els.subtitleSearchStatus.textContent = "";
 }
@@ -8813,45 +8857,61 @@ function updateSubtitleSearchControl() {
 }
 
 async function searchSubtitles() {
-  if (!state.selected) {
+  const selected = state.selected;
+  if (!selected) {
     return;
   }
 
   els.searchSubtitles.disabled = true;
   els.subtitleSearchStatus.textContent = "Searching subtitles...";
   els.subtitleCandidatesLabel.classList.add("hidden");
-  els.subtitleCandidatesSelect.innerHTML = "";
+  els.subtitleCandidatesList.replaceChildren();
   els.subtitleSyncControls.classList.add("hidden");
 
   try {
     const language = els.subtitleLanguageInput.value.trim() || "en";
-    const result = await api(`/api/catalog/${state.selected.mediaType}/${state.selected.id}/subtitles/search?language=${encodeURIComponent(language)}`);
+    const params = new URLSearchParams({ language });
+    const title = els.subtitleTitleInput.value.trim();
+    if (title) params.set("title", title);
+    const result = await api(`/api/catalog/${selected.mediaType}/${selected.id}/subtitles/search?${params}`);
+    if (state.selected !== selected) return;
     if (!result.enabled) {
       els.subtitleSearchStatus.textContent = result.reason || "Subtitle search is disabled.";
       return;
     }
 
     if (!result.candidates || result.candidates.length === 0) {
-      els.subtitleSearchStatus.textContent = "No subtitle matches found.";
+      els.subtitleSearchStatus.textContent = result.reason || "No subtitle matches found. Try another search title.";
       return;
     }
 
-    fillSelect(els.subtitleCandidatesSelect, result.candidates.map((candidate) => ({
-      id: candidate.id,
-      label: candidate.label
-    })));
+    for (const [index, candidate] of result.candidates.entries()) {
+      const label = document.createElement("label");
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = "subtitleCandidate";
+      radio.value = candidate.id;
+      radio.checked = index === 0;
+      const text = document.createElement("span");
+      text.textContent = candidate.label;
+      label.append(radio, text);
+      els.subtitleCandidatesList.append(label);
+    }
     els.subtitleCandidatesLabel.classList.remove("hidden");
     els.subtitleSyncControls.classList.remove("hidden");
     els.subtitleSearchStatus.textContent = `${result.candidates.length} matches found. Choose one to download and auto-sync.`;
   } catch (err) {
-    els.subtitleSearchStatus.textContent = "Subtitle search failed.";
+    if (state.selected === selected) {
+      els.subtitleSearchStatus.textContent = err.message || "Subtitle search failed.";
+    }
   } finally {
     els.searchSubtitles.disabled = false;
   }
 }
 
 async function addSelectedSubtitle() {
-  if (!state.selected || !els.subtitleCandidatesSelect.value) {
+  const candidate = els.subtitleCandidatesList.querySelector("input:checked");
+  if (!state.selected || !candidate) {
     return;
   }
 
@@ -8862,7 +8922,7 @@ async function addSelectedSubtitle() {
     const result = await api(`/api/catalog/${state.selected.mediaType}/${state.selected.id}/subtitles/select`, state.token, {
       method: "POST",
       body: JSON.stringify({
-        candidateId: els.subtitleCandidatesSelect.value
+        candidateId: candidate.value
       })
     });
 
@@ -8871,10 +8931,10 @@ async function addSelectedSubtitle() {
       appendOrReplaceOption(els.subtitleSelect, option.id, option.label);
       els.subtitleSelect.value = option.id;
       savePlaybackPreferencesFromControls();
-      els.subtitleSearchStatus.textContent = "Subtitle synced, added, and selected.";
+      els.subtitleSearchStatus.textContent = option.sync?.synced ? "Subtitle synced, added, and selected." : "Subtitle added and selected.";
     }
   } catch (err) {
-    els.subtitleSearchStatus.textContent = "Failed to add or sync subtitle. Check subtitle provider and sync settings.";
+    els.subtitleSearchStatus.textContent = err.message || "Failed to add or sync subtitle.";
   } finally {
     els.addSubtitle.disabled = false;
   }
